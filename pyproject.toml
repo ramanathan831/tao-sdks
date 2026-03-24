@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tao-sdk"
+version = "0.1.0"
+description = "TAO Execution SDK — agentic fine-tuning interface over TAO Core"
+requires-python = ">=3.10"
+dependencies = [
+    "nvidia-tao-core>=6.26.3",
+    "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["tao_sdk*"]

@@ -1,0 +1,750 @@
+"""Tests for tao_sdk.sdk."""
+
+import json
+import os
+
+import pytest
+from unittest.mock import MagicMock, patch, PropertyMock
+
+from tao_sdk.models import CredentialError, Job, JobStatus
+from tao_sdk.sdk import TaoExecutionSDK, _SDKLeptonHandler, _load_credentials, load_job_config
+
+
+# ---------------------------------------------------------------------------
+# _SDKLeptonHandler tests
+# ---------------------------------------------------------------------------
+
+class TestSDKLeptonHandler:
+
+    @patch("tao_sdk.sdk.LeptonHandler.__init__", return_value=None)
+    def test_update_job_status_is_noop(self, mock_init):
+        handler = _SDKLeptonHandler.__new__(_SDKLeptonHandler)
+        handler.logger = MagicMock()
+        # Should not raise or do anything
+        handler.update_job_status("job-1", "RUNNING", "msg")
+
+    @patch("tao_sdk.sdk.LeptonHandler.__init__", return_value=None)
+    def test_normalize_status_none_to_complete(self, mock_init):
+        handler = _SDKLeptonHandler.__new__(_SDKLeptonHandler)
+        assert handler.normalize_status(None) == "Complete"
+
+    @patch("tao_sdk.sdk.LeptonHandler.__init__", return_value=None)
+    def test_normalize_status_passthrough(self, mock_init):
+        handler = _SDKLeptonHandler.__new__(_SDKLeptonHandler)
+        for status in ("Pending", "Running", "Error", "Paused", "Canceled"):
+            assert handler.normalize_status(status) == status
+
+    @patch("tao_sdk.sdk.LeptonHandler.__init__", return_value=None)
+    def test_get_tao_image_pull_secret_with_ngc_key(self, mock_init):
+        handler = _SDKLeptonHandler.__new__(_SDKLeptonHandler)
+        handler.logger = MagicMock()
+        handler._creds = {"NGC_KEY": "my-ngc-key"}
+        handler.create_image_pull_secret = MagicMock(return_value="tao-image-pull-secret")
+
+        result = handler.get_tao_image_pull_secret()
+        handler.create_image_pull_secret.assert_called_once_with("my-ngc-key")
+        assert result == "tao-image-pull-secret"
+
+    @patch("tao_sdk.sdk.LeptonHandler.__init__", return_value=None)
+    def test_get_tao_image_pull_secret_without_ngc_key(self, mock_init):
+        handler = _SDKLeptonHandler.__new__(_SDKLeptonHandler)
+        handler.logger = MagicMock()
+        handler._creds = {}
+
+        result = handler.get_tao_image_pull_secret()
+        assert result is None
+
+
+# ---------------------------------------------------------------------------
+# TaoExecutionSDK credential validation
+# ---------------------------------------------------------------------------
+
+class TestSDKCredentials:
+
+    def test_missing_workspace_id(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)  # avoid auto-discovering secrets.json from cwd
+        monkeypatch.delenv("LEPTON_WORKSPACE_ID", raising=False)
+        monkeypatch.delenv("LEPTON_AUTH_TOKEN", raising=False)
+        monkeypatch.delenv("TAONEXT_CREDS_FILE", raising=False)
+        with pytest.raises(CredentialError, match="LEPTON_WORKSPACE_ID"):
+            TaoExecutionSDK()
+
+    def test_missing_auth_token(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("LEPTON_WORKSPACE_ID", "ws")
+        monkeypatch.delenv("LEPTON_AUTH_TOKEN", raising=False)
+        monkeypatch.delenv("TAONEXT_CREDS_FILE", raising=False)
+        with pytest.raises(CredentialError, match="LEPTON_AUTH_TOKEN"):
+            TaoExecutionSDK()
+
+    @patch("tao_sdk.sdk._SDKLeptonHandler")
+    def test_valid_credentials(self, MockHandler, lepton_env):
+        sdk = TaoExecutionSDK(state_file=lepton_env)
+        assert sdk._workspace_id == "test-workspace"
+        assert sdk._auth_token == "test-token"
+        sdk._monitor.stop()
+
+
+# ---------------------------------------------------------------------------
+# TaoExecutionSDK._get_handler
+# ---------------------------------------------------------------------------
+
+class TestGetHandler:
+
+    @patch("tao_sdk.sdk._SDKLeptonHandler")
+    def test_lepton_returns_handler(self, MockHandler, lepton_env):
+        sdk = TaoExecutionSDK(state_file=lepton_env)
+        handler = sdk._get_handler("lepton")
+        assert handler is sdk._lepton_handler
+        sdk._monitor.stop()
+
+    @patch("tao_sdk.sdk._SDKLeptonHandler")
+    def test_unknown_backend_raises(self, MockHandler, lepton_env):
+        sdk = TaoExecutionSDK(state_file=lepton_env)
+        with pytest.raises(NotImplementedError, match="slurm"):
+            sdk._get_handler("slurm")
+        sdk._monitor.stop()
+
+
+# ---------------------------------------------------------------------------
+# TaoExecutionSDK.get_default_specs
+# ---------------------------------------------------------------------------
+
+class TestGetDefaultSpecs:
+
+    @patch("tao_sdk.sdk._SDKLeptonHandler")
+    @patch("tao_sdk.sdk.generate_schema")
+    @patch("tao_sdk.sdk.get_microservices_network_and_action")
+    def test_returns_defaults(self, mock_map, mock_schema, MockHandler, lepton_env):
+        mock_map.return_value = ("nvdinov2", "train")
+        mock_schema.return_value = {
+            "default": {"train": {"num_epochs": 50}, "model": {"backbone": "dinov2"}},
+            "properties": {},
+        }
+
+        sdk = TaoExecutionSDK(state_file=lepton_env)
+        specs = sdk.get_default_specs("nvdinov2", "train")
+
+        assert specs["train"]["num_epochs"] == 50
+        mock_map.assert_called_once_with("nvdinov2", "train")
+        mock_schema.assert_called_once_with("nvdinov2", "train")
+        sdk._monitor.stop()
+
+    @patch("tao_sdk.sdk._SDKLeptonHandler")
+    @patch("tao_sdk.sdk.generate_schema")
+    @patch("tao_sdk.sdk.get_microservices_network_and_action")
+    def test_empty_defaults_raises(self, mock_map, mock_schema, MockHandler, lepton_env):
+        mock_map.return_value = ("foo", "train")
+        mock_schema.return_value = {"default": {}, "properties": {}}
+
+        sdk = TaoExecutionSDK(state_file=lepton_env)
+        with pytest.raises(ValueError, match="No default specs found"):
+            sdk.get_default_specs("foo", "train")
+        sdk._monitor.stop()
+
+
+# ---------------------------------------------------------------------------
+# TaoExecutionSDK.create_job
+# ---------------------------------------------------------------------------
+
+class TestCreateJob:
+
+    @patch("tao_sdk.sdk._SDKLeptonHandler")
+    @patch("tao_sdk.sdk.get_microservices_network_and_action", return_value=("nvdinov2", "train"))
+    @patch("tao_sdk.sdk.read_network_config")
+    @patch("tao_sdk.sdk.DOCKER_IMAGE_MAPPER", {"TAO_PYTORCH": "nvcr.io/nvidia/tao:6.0.0-pyt"})
+    @patch("tao_sdk.sdk.DOCKER_IMAGE_VERSION", {})
+    def test_create_job_success(self, mock_config, mock_map, MockHandler, cloud_env):
+        mock_config.return_value = {"api_params": {"image": "TAO_PYTORCH"}}
+        mock_handler = MockHandler.return_value
+        mock_handler.get_job_name.return_value = "tao-job-abcde"
+        mock_handler.create_job.return_value = MagicMock()
+
+        sdk = TaoExecutionSDK(state_file=cloud_env)
+        job = sdk.create_job(
+            network_arch="nvdinov2",
+            workspace_id="ws-1",
+            train_dataset_uri="s3://data/train",
+            eval_dataset_uri="s3://data/eval",
+            action="train",
+            specs={"train": {"num_epochs": 10}},
+        )
+
+        assert isinstance(job, Job)
+        assert job.network_arch == "nvdinov2"
+        assert job.action == "train"
+        assert job.workspace_id == "ws-1"
+        assert job.backend_type == "lepton"
+        assert job.backend_job_id == "tao-job-abcde"
+        assert job.status == "Pending"
+        assert job.id in sdk._jobs
+
+        mock_handler.create_job.assert_called_once()
+        call_kwargs = mock_handler.create_job.call_args
+        assert call_kwargs.kwargs["image"] == "nvcr.io/nvidia/tao:6.0.0-pyt"
+        sdk._monitor.stop()
+
+    @patch("tao_sdk.sdk._SDKLeptonHandler")
+    @patch("tao_sdk.sdk.get_microservices_network_and_action", return_value=("nvdinov2", "train"))
+    @patch("tao_sdk.sdk.read_network_config")
+    @patch("tao_sdk.sdk.DOCKER_IMAGE_MAPPER", {"TAO_PYTORCH": "nvcr.io/nvidia/tao:6.0.0-pyt"})
+    @patch("tao_sdk.sdk.DOCKER_IMAGE_VERSION", {})
+    def test_create_job_registers_hooks(self, mock_config, mock_map, MockHandler, cloud_env):
+        mock_config.return_value = {"api_params": {"image": "TAO_PYTORCH"}}
+        mock_handler = MockHandler.return_value
+        mock_handler.get_job_name.return_value = "tao-job-xyz"
+        mock_handler.create_job.return_value = MagicMock()
+
+        sdk = TaoExecutionSDK(state_file=cloud_env)
+        hooks = {"on_complete": lambda j: None}
+        job = sdk.create_job(
+            network_arch="nvdinov2", workspace_id="ws-1",
+            train_dataset_uri="s3://t", action="train", hooks=hooks,
+        )
+
+        assert job.id in sdk._monitor._watched
+        sdk._monitor.stop()
+
+    @patch("tao_sdk.sdk._SDKLeptonHandler")
+    @patch("tao_sdk.sdk.get_microservices_network_and_action", return_value=("nvdinov2", "train"))
+    @patch("tao_sdk.sdk.read_network_config")
+    @patch("tao_sdk.sdk.DOCKER_IMAGE_MAPPER", {"TAO_PYTORCH": "nvcr.io/nvidia/tao:6.0.0-pyt"})
+    @patch("tao_sdk.sdk.DOCKER_IMAGE_VERSION", {})
+    def test_create_job_passes_backend_details(self, mock_config, mock_map, MockHandler, cloud_env):
+        mock_config.return_value = {"api_params": {"image": "TAO_PYTORCH"}}
+        mock_handler = MockHandler.return_value
+        mock_handler.get_job_name.return_value = "tao-job-xyz"
+        mock_handler.create_job.return_value = MagicMock()
+
+        sdk = TaoExecutionSDK(state_file=cloud_env)
+        job = sdk.create_job(
+            network_arch="nvdinov2", workspace_id="ws-1",
+            train_dataset_uri="s3://t", action="train",
+            backend_details={
+                "backend_type": "lepton",
+                "resource_shape": "gpu.a100.8",
+                "dedicated_node_group": "dgx-pool",
+                "num_nodes": 2,
+            },
+        )
+
+        call_kwargs = mock_handler.create_job.call_args.kwargs
+        assert call_kwargs["resource_shape"] == "gpu.a100.8"
+        assert call_kwargs["dedicated_node_group"] == "dgx-pool"
+        assert call_kwargs["num_nodes"] == 2
+        sdk._monitor.stop()
+
+
+# ---------------------------------------------------------------------------
+# TaoExecutionSDK.get_job_status
+# ---------------------------------------------------------------------------
+
+class TestGetJobStatus:
+
+    @patch("tao_sdk.sdk._SDKLeptonHandler")
+    def test_known_job(self, MockHandler, lepton_env):
+        mock_handler = MockHandler.return_value
+        mock_handler.get_tao_job_status.return_value = "Running"
+        mock_handler.normalize_status.side_effect = lambda r: r
+
+        sdk = TaoExecutionSDK(state_file=lepton_env)
+        job = Job(id="j-1", network_arch="n", action="a", workspace_id="w", backend_type="lepton")
+        sdk._jobs["j-1"] = job
+
+        status = sdk.get_job_status("j-1")
+        assert status.status == "Running"
+        assert job.status == "Running"
+        sdk._monitor.stop()
+
+    @patch("tao_sdk.sdk._SDKLeptonHandler")
+    def test_unknown_job(self, MockHandler, lepton_env):
+        sdk = TaoExecutionSDK(state_file=lepton_env)
+        status = sdk.get_job_status("nonexistent")
+        assert status.status == "Unknown"
+        sdk._monitor.stop()
+
+
+# ---------------------------------------------------------------------------
+# TaoExecutionSDK.get_job_logs
+# ---------------------------------------------------------------------------
+
+class TestGetJobLogs:
+
+    @patch("tao_sdk.sdk._SDKLeptonHandler")
+    def test_returns_logs(self, MockHandler, lepton_env):
+        mock_handler = MockHandler.return_value
+        mock_handler.get_job_logs.return_value = "line1\nline2"
+
+        sdk = TaoExecutionSDK(state_file=lepton_env)
+        job = Job(id="j-1", network_arch="n", action="a", workspace_id="w", backend_type="lepton")
+        sdk._jobs["j-1"] = job
+
+        logs = sdk.get_job_logs("j-1", tail=10)
+        assert logs == "line1\nline2"
+        mock_handler.get_job_logs.assert_called_once_with("j-1", tail_lines=10)
+        sdk._monitor.stop()
+
+    @patch("tao_sdk.sdk._SDKLeptonHandler")
+    def test_unknown_job_returns_empty(self, MockHandler, lepton_env):
+        sdk = TaoExecutionSDK(state_file=lepton_env)
+        assert sdk.get_job_logs("nonexistent") == ""
+        sdk._monitor.stop()
+
+    @patch("tao_sdk.sdk._SDKLeptonHandler")
+    def test_none_logs_returns_empty(self, MockHandler, lepton_env):
+        mock_handler = MockHandler.return_value
+        mock_handler.get_job_logs.return_value = None
+
+        sdk = TaoExecutionSDK(state_file=lepton_env)
+        job = Job(id="j-1", network_arch="n", action="a", workspace_id="w", backend_type="lepton")
+        sdk._jobs["j-1"] = job
+
+        assert sdk.get_job_logs("j-1") == ""
+        sdk._monitor.stop()
+
+
+# ---------------------------------------------------------------------------
+# TaoExecutionSDK.cancel_job
+# ---------------------------------------------------------------------------
+
+class TestCancelJob:
+
+    @patch("tao_sdk.sdk._SDKLeptonHandler")
+    def test_cancel_success(self, MockHandler, lepton_env):
+        mock_handler = MockHandler.return_value
+        mock_handler.delete.return_value = True
+
+        sdk = TaoExecutionSDK(state_file=lepton_env)
+        job = Job(id="j-1", network_arch="n", action="a", workspace_id="w", backend_type="lepton")
+        sdk._jobs["j-1"] = job
+
+        # Watch so we can verify unwatch
+        sdk._monitor.watch(job, {}, mock_handler)
+
+        result = sdk.cancel_job("j-1")
+        assert result is True
+        assert job.status == "Canceled"
+        assert "j-1" not in sdk._monitor._watched
+        sdk._monitor.stop()
+
+    @patch("tao_sdk.sdk._SDKLeptonHandler")
+    def test_cancel_unknown_job(self, MockHandler, lepton_env):
+        sdk = TaoExecutionSDK(state_file=lepton_env)
+        assert sdk.cancel_job("nonexistent") is False
+        sdk._monitor.stop()
+
+
+# ---------------------------------------------------------------------------
+# TaoExecutionSDK.get_checkpoints (v1 stub)
+# ---------------------------------------------------------------------------
+
+class TestGetCheckpoints:
+
+    @patch("tao_sdk.sdk._SDKLeptonHandler")
+    def test_returns_empty_list(self, MockHandler, lepton_env):
+        sdk = TaoExecutionSDK(state_file=lepton_env)
+        assert sdk.get_checkpoints("j-1") == []
+        sdk._monitor.stop()
+
+
+# ---------------------------------------------------------------------------
+# TaoExecutionSDK._resolve_image
+# ---------------------------------------------------------------------------
+
+class TestResolveImage:
+
+    @patch("tao_sdk.sdk._SDKLeptonHandler")
+    @patch("tao_sdk.sdk.read_network_config")
+    @patch("tao_sdk.sdk.DOCKER_IMAGE_MAPPER", {"TAO_PYTORCH": "nvcr.io/nvidia/tao:6.0.0-pyt"})
+    @patch("tao_sdk.sdk.DOCKER_IMAGE_VERSION", {"nvdinov2": ("6.25.7", "6.0.0")})
+    def test_resolve_with_version_override(self, mock_config, MockHandler, lepton_env):
+        mock_config.return_value = {"api_params": {"image": "TAO_PYTORCH"}}
+        sdk = TaoExecutionSDK(state_file=lepton_env)
+
+        # Version override replaces 6.25.7 with 6.0.0 — but image already has 6.0.0
+        # so it stays the same
+        image = sdk._resolve_image("nvdinov2")
+        assert "nvcr.io/nvidia/tao" in image
+        sdk._monitor.stop()
+
+    @patch("tao_sdk.sdk._SDKLeptonHandler")
+    @patch("tao_sdk.sdk.read_network_config")
+    def test_missing_network_config_raises(self, mock_config, MockHandler, lepton_env):
+        mock_config.return_value = {}
+        sdk = TaoExecutionSDK(state_file=lepton_env)
+        with pytest.raises(ValueError, match="No network config"):
+            sdk._resolve_image("nonexistent")
+        sdk._monitor.stop()
+
+
+# ---------------------------------------------------------------------------
+# TaoExecutionSDK._resolve_resource_shape
+# ---------------------------------------------------------------------------
+
+class TestResolveResourceShape:
+
+    def _make_instances(self):
+        return {
+            "id-1gpu": {
+                "cluster": "pool-a", "gpu_type": "gpu.a100.1",
+                "instance_type": "A100", "gpu_count": 1,
+            },
+            "id-4gpu": {
+                "cluster": "pool-a", "gpu_type": "gpu.a100.4",
+                "instance_type": "A100", "gpu_count": 4,
+            },
+            "id-8gpu-a": {
+                "cluster": "pool-a", "gpu_type": "gpu.a100.8",
+                "instance_type": "A100", "gpu_count": 8,
+            },
+            "id-8gpu-b": {
+                "cluster": "pool-b", "gpu_type": "gpu.h100.8",
+                "instance_type": "H100", "gpu_count": 8,
+            },
+        }
+
+    def test_exact_match(self):
+        handler = MagicMock()
+        handler.get_available_instances.return_value = self._make_instances()
+
+        shape, node_group = TaoExecutionSDK._resolve_resource_shape(handler, 4)
+        assert shape == "gpu.a100.4"
+        assert node_group == "pool-a"
+
+    def test_prefers_requested_node_group(self):
+        handler = MagicMock()
+        handler.get_available_instances.return_value = self._make_instances()
+
+        shape, node_group = TaoExecutionSDK._resolve_resource_shape(
+            handler, 8, preferred_node_group="pool-b"
+        )
+        assert shape == "gpu.h100.8"
+        assert node_group == "pool-b"
+
+    def test_falls_back_to_larger(self):
+        """If no exact match, pick the smallest shape with >= requested GPUs."""
+        handler = MagicMock()
+        handler.get_available_instances.return_value = self._make_instances()
+
+        shape, node_group = TaoExecutionSDK._resolve_resource_shape(handler, 2)
+        assert shape == "gpu.a100.4"  # smallest >= 2
+
+    def test_no_match_returns_none(self):
+        handler = MagicMock()
+        handler.get_available_instances.return_value = self._make_instances()
+
+        shape, node_group = TaoExecutionSDK._resolve_resource_shape(handler, 16)
+        assert shape is None
+
+    def test_empty_instances_returns_none(self):
+        handler = MagicMock()
+        handler.get_available_instances.return_value = {}
+
+        shape, node_group = TaoExecutionSDK._resolve_resource_shape(handler, 1)
+        assert shape is None
+
+    def test_api_error_returns_none(self):
+        handler = MagicMock()
+        handler.get_available_instances.side_effect = ConnectionError("network down")
+
+        shape, node_group = TaoExecutionSDK._resolve_resource_shape(handler, 1)
+        assert shape is None
+
+
+# ---------------------------------------------------------------------------
+# TaoExecutionSDK._build_cloud_metadata
+# ---------------------------------------------------------------------------
+
+class TestBuildCloudMetadata:
+
+    def test_nested_structure(self):
+        """CLOUD_METADATA must be nested: {cloud_type: {bucket: {creds}}}."""
+        creds = {
+            "ACCESS_KEY": "ak",
+            "SECRET_KEY": "sk",
+            "S3_ENDPOINT_URL": "https://s3.test",
+            "S3_BUCKET_NAME": "mybucket",
+            "CLOUD_REGION": "us-east-1",
+        }
+        meta = TaoExecutionSDK._build_cloud_metadata(
+            "ws-1", "lepton://mybucket/train", "lepton://mybucket/eval", "", creds
+        )
+
+        assert "lepton" in meta
+        assert "mybucket" in meta["lepton"]
+        assert meta["lepton"]["mybucket"]["access_key"] == "ak"
+        assert meta["lepton"]["mybucket"]["secret_key"] == "sk"
+        assert meta["lepton"]["mybucket"]["endpoint_url"] == "https://s3.test"
+        assert meta["lepton"]["mybucket"]["cloud_region"] == "us-east-1"
+
+    def test_aws_cloud_type(self):
+        """aws:// URIs set cloud_type to 'aws'."""
+        creds = {"S3_BUCKET_NAME": "bucket", "ACCESS_KEY": "ak", "SECRET_KEY": "sk"}
+        meta = TaoExecutionSDK._build_cloud_metadata(
+            "ws-1", "aws://bucket/train", "", "", creds
+        )
+        assert "aws" in meta
+        assert "bucket" in meta["aws"]
+
+    def test_no_creds_empty_metadata(self):
+        """No bucket name → empty cloud_metadata."""
+        meta = TaoExecutionSDK._build_cloud_metadata("ws-1", "s3://t", "", "")
+        assert meta == {}
+
+
+# ---------------------------------------------------------------------------
+# _load_credentials
+# ---------------------------------------------------------------------------
+
+class TestLoadCredentials:
+
+    def test_from_file(self, tmp_path, monkeypatch):
+        """Credentials file is loaded correctly."""
+        # Clear env vars so only the file is used
+        for key in ("LEPTON_WORKSPACE_ID", "LEPTON_AUTH_TOKEN", "NGC_KEY",
+                     "ACCESS_KEY", "SECRET_KEY",
+                     "S3_ENDPOINT_URL", "S3_BUCKET_NAME"):
+            monkeypatch.delenv(key, raising=False)
+
+        creds_path = tmp_path / "secrets.json"
+        creds_path.write_text(json.dumps({
+            "LEPTON_WORKSPACE_ID": "file-ws",
+            "LEPTON_AUTH_TOKEN": "file-token",
+            "NGC_KEY": "file-ngc",
+            "ACCESS_KEY": "file-ak",
+        }))
+
+        creds = _load_credentials(str(creds_path))
+        assert creds["LEPTON_WORKSPACE_ID"] == "file-ws"
+        assert creds["LEPTON_AUTH_TOKEN"] == "file-token"
+        assert creds["NGC_KEY"] == "file-ngc"
+        assert creds["ACCESS_KEY"] == "file-ak"
+        assert "S3_ENDPOINT_URL" not in creds  # not in file, not in env
+
+    def test_env_overrides_file(self, tmp_path, monkeypatch):
+        """Env vars take priority over file values."""
+        creds_path = tmp_path / "secrets.json"
+        creds_path.write_text(json.dumps({
+            "LEPTON_WORKSPACE_ID": "file-ws",
+            "LEPTON_AUTH_TOKEN": "file-token",
+        }))
+        monkeypatch.setenv("LEPTON_AUTH_TOKEN", "env-token")
+
+        creds = _load_credentials(str(creds_path))
+        assert creds["LEPTON_WORKSPACE_ID"] == "file-ws"       # from file
+        assert creds["LEPTON_AUTH_TOKEN"] == "env-token"        # env wins
+
+    def test_taonext_creds_file_env_var(self, tmp_path, monkeypatch):
+        """TAONEXT_CREDS_FILE env var is used when no explicit path given."""
+        for key in ("LEPTON_WORKSPACE_ID", "LEPTON_AUTH_TOKEN"):
+            monkeypatch.delenv(key, raising=False)
+
+        creds_path = tmp_path / "secrets.json"
+        creds_path.write_text(json.dumps({
+            "LEPTON_WORKSPACE_ID": "envfile-ws",
+            "LEPTON_AUTH_TOKEN": "envfile-token",
+        }))
+        monkeypatch.setenv("TAONEXT_CREDS_FILE", str(creds_path))
+
+        creds = _load_credentials()
+        assert creds["LEPTON_WORKSPACE_ID"] == "envfile-ws"
+
+    def test_missing_file_raises(self):
+        with pytest.raises(CredentialError, match="not found"):
+            _load_credentials("/nonexistent/secrets.json")
+
+    def test_invalid_json_raises(self, tmp_path):
+        bad = tmp_path / "bad.json"
+        bad.write_text("not json")
+        with pytest.raises(CredentialError, match="Invalid JSON"):
+            _load_credentials(str(bad))
+
+    def test_no_file_env_only(self, monkeypatch):
+        """When no file is provided, only env vars are used."""
+        monkeypatch.delenv("TAONEXT_CREDS_FILE", raising=False)
+        monkeypatch.setenv("LEPTON_WORKSPACE_ID", "env-ws")
+        monkeypatch.setenv("LEPTON_AUTH_TOKEN", "env-token")
+
+        creds = _load_credentials()
+        assert creds["LEPTON_WORKSPACE_ID"] == "env-ws"
+        assert creds["LEPTON_AUTH_TOKEN"] == "env-token"
+
+    def test_auto_discover_secrets_json(self, tmp_path, monkeypatch):
+        """secrets.json in cwd is auto-discovered when no explicit path given."""
+        for key in ("LEPTON_WORKSPACE_ID", "LEPTON_AUTH_TOKEN"):
+            monkeypatch.delenv(key, raising=False)
+        monkeypatch.delenv("TAONEXT_CREDS_FILE", raising=False)
+
+        secrets = tmp_path / "secrets.json"
+        secrets.write_text(json.dumps({
+            "LEPTON_WORKSPACE_ID": "auto-ws",
+            "LEPTON_AUTH_TOKEN": "auto-tok",
+        }))
+        monkeypatch.chdir(tmp_path)
+
+        creds = _load_credentials()
+        assert creds["LEPTON_WORKSPACE_ID"] == "auto-ws"
+
+    def test_ignores_unknown_keys_in_file(self, tmp_path, monkeypatch):
+        """Unknown keys in the credentials file are silently ignored."""
+        for key in ("LEPTON_WORKSPACE_ID", "LEPTON_AUTH_TOKEN"):
+            monkeypatch.delenv(key, raising=False)
+
+        creds_path = tmp_path / "secrets.json"
+        creds_path.write_text(json.dumps({
+            "LEPTON_WORKSPACE_ID": "ws",
+            "LEPTON_AUTH_TOKEN": "tok",
+            "RANDOM_KEY": "should-be-ignored",
+        }))
+
+        creds = _load_credentials(str(creds_path))
+        assert "RANDOM_KEY" not in creds
+
+    def test_empty_values_in_file_skipped(self, tmp_path, monkeypatch):
+        """Empty string values in the file are not loaded."""
+        monkeypatch.delenv("LEPTON_WORKSPACE_ID", raising=False)
+        monkeypatch.delenv("NGC_KEY", raising=False)
+
+        creds_path = tmp_path / "secrets.json"
+        creds_path.write_text(json.dumps({
+            "LEPTON_WORKSPACE_ID": "ws",
+            "LEPTON_AUTH_TOKEN": "tok",
+            "NGC_KEY": "",
+        }))
+
+        creds = _load_credentials(str(creds_path))
+        assert "NGC_KEY" not in creds
+
+
+# ---------------------------------------------------------------------------
+# TaoExecutionSDK with creds_file
+# ---------------------------------------------------------------------------
+
+class TestSDKCredsFile:
+
+    @patch("tao_sdk.sdk._SDKLeptonHandler")
+    def test_init_from_creds_file(self, MockHandler, tmp_path, monkeypatch):
+        """SDK initializes successfully from a credentials file."""
+        for key in ("LEPTON_WORKSPACE_ID", "LEPTON_AUTH_TOKEN"):
+            monkeypatch.delenv(key, raising=False)
+
+        creds_path = tmp_path / "secrets.json"
+        creds_path.write_text(json.dumps({
+            "LEPTON_WORKSPACE_ID": "file-ws",
+            "LEPTON_AUTH_TOKEN": "file-tok",
+            "NGC_KEY": "file-ngc",
+        }))
+
+        state_file = str(tmp_path / "state.json")
+        sdk = TaoExecutionSDK(creds_file=str(creds_path), state_file=state_file)
+
+        assert sdk._workspace_id == "file-ws"
+        assert sdk._auth_token == "file-tok"
+        assert sdk._creds["NGC_KEY"] == "file-ngc"
+        sdk._monitor.stop()
+
+    @patch("tao_sdk.sdk._SDKLeptonHandler")
+    def test_constructor_args_override_file(self, MockHandler, tmp_path, monkeypatch):
+        """Constructor args take priority over file values."""
+        for key in ("LEPTON_WORKSPACE_ID", "LEPTON_AUTH_TOKEN"):
+            monkeypatch.delenv(key, raising=False)
+
+        creds_path = tmp_path / "secrets.json"
+        creds_path.write_text(json.dumps({
+            "LEPTON_WORKSPACE_ID": "file-ws",
+            "LEPTON_AUTH_TOKEN": "file-tok",
+        }))
+
+        state_file = str(tmp_path / "state.json")
+        sdk = TaoExecutionSDK(
+            workspace_id="arg-ws", auth_token="arg-tok",
+            creds_file=str(creds_path), state_file=state_file,
+        )
+
+        assert sdk._workspace_id == "arg-ws"
+        assert sdk._auth_token == "arg-tok"
+        sdk._monitor.stop()
+
+
+# ---------------------------------------------------------------------------
+# load_job_config
+# ---------------------------------------------------------------------------
+
+class TestLoadJobConfig:
+
+    def test_load_valid_config(self, tmp_path):
+        config_path = tmp_path / "job_config.json"
+        config_path.write_text(json.dumps({
+            "network_arch": "clip",
+            "action": "train",
+            "image": "nvcr.io/nvidia/tao/tao-toolkit:6.26.3-pyt",
+            "train_dataset_uri": "s3://bucket/train",
+            "eval_dataset_uri": "s3://bucket/val",
+        }))
+
+        config = load_job_config(str(config_path))
+        assert config["network_arch"] == "clip"
+        assert config["image"] == "nvcr.io/nvidia/tao/tao-toolkit:6.26.3-pyt"
+        assert config["train_dataset_uri"] == "s3://bucket/train"
+
+    def test_missing_file_raises(self):
+        with pytest.raises(FileNotFoundError):
+            load_job_config("/nonexistent/config.json")
+
+    def test_invalid_json_raises(self, tmp_path):
+        bad = tmp_path / "bad.json"
+        bad.write_text("{broken")
+        with pytest.raises(ValueError, match="Invalid JSON"):
+            load_job_config(str(bad))
+
+
+# ---------------------------------------------------------------------------
+# create_job with image override
+# ---------------------------------------------------------------------------
+
+class TestCreateJobImageOverride:
+
+    @patch("tao_sdk.sdk._SDKLeptonHandler")
+    @patch("tao_sdk.sdk.get_microservices_network_and_action", return_value=("clip", "train"))
+    def test_image_override_skips_resolve(self, mock_map, MockHandler, cloud_env):
+        """When image is provided, _resolve_image is not called."""
+        mock_handler = MockHandler.return_value
+        mock_handler.get_job_name.return_value = "tao-job-xyz"
+        mock_handler.create_job.return_value = MagicMock()
+
+        sdk = TaoExecutionSDK(state_file=cloud_env)
+        job = sdk.create_job(
+            network_arch="clip",
+            workspace_id="ws-1",
+            train_dataset_uri="s3://data/train",
+            action="train",
+            image="nvcr.io/nvidia/tao/tao-toolkit:6.26.3-pyt",
+        )
+
+        call_kwargs = mock_handler.create_job.call_args.kwargs
+        assert call_kwargs["image"] == "nvcr.io/nvidia/tao/tao-toolkit:6.26.3-pyt"
+        sdk._monitor.stop()
+
+    @patch("tao_sdk.sdk._SDKLeptonHandler")
+    @patch("tao_sdk.sdk.get_microservices_network_and_action", return_value=("clip", "train"))
+    @patch("tao_sdk.sdk.read_network_config")
+    @patch("tao_sdk.sdk.DOCKER_IMAGE_MAPPER", {"TAO_PYTORCH": "nvcr.io/nvidia/tao:6.0.0-pyt"})
+    @patch("tao_sdk.sdk.DOCKER_IMAGE_VERSION", {})
+    def test_no_image_uses_resolve(self, mock_config, mock_map, MockHandler, cloud_env):
+        """When image is not provided, _resolve_image is used."""
+        mock_config.return_value = {"api_params": {"image": "TAO_PYTORCH"}}
+        mock_handler = MockHandler.return_value
+        mock_handler.get_job_name.return_value = "tao-job-xyz"
+        mock_handler.create_job.return_value = MagicMock()
+
+        sdk = TaoExecutionSDK(state_file=cloud_env)
+        job = sdk.create_job(
+            network_arch="clip",
+            workspace_id="ws-1",
+            train_dataset_uri="s3://data/train",
+            action="train",
+        )
+
+        call_kwargs = mock_handler.create_job.call_args.kwargs
+        assert call_kwargs["image"] == "nvcr.io/nvidia/tao:6.0.0-pyt"
+        sdk._monitor.stop()

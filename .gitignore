@@ -1,0 +1,27 @@
+# Credentials — never commit
+secrets.json
+
+# Session state
+tao_session_state.json
+job_plan.json
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+*.egg
+
+# Virtual env
+.venv/
+venv/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
