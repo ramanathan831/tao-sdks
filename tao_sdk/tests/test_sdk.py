@@ -629,6 +629,29 @@ class TestSDKCredsFile:
 
 
 # ---------------------------------------------------------------------------
+# SDK — list_skills
+# ---------------------------------------------------------------------------
+
+class TestSDKListSkills:
+
+    def test_list_skills_returns_catalog(self):
+        """sdk.list_skills() returns the skill catalog without needing credentials."""
+        sdk = TaoExecutionSDK.__new__(TaoExecutionSDK)
+        catalog = sdk.list_skills()
+        assert len(catalog) >= 10
+        names = {s["name"] for s in catalog}
+        assert "cosmos-rl" in names
+        assert "lepton" in names
+
+    def test_list_skills_entries_have_paths(self):
+        import os
+        sdk = TaoExecutionSDK.__new__(TaoExecutionSDK)
+        catalog = sdk.list_skills()
+        for entry in catalog:
+            assert os.path.isdir(entry["path"])
+
+
+# ---------------------------------------------------------------------------
 # load_job_config
 # ---------------------------------------------------------------------------
 
