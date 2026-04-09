@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 # 2. TAO_SKILL_BANK_PATH env var
 # 3. tao-skill-marketplace submodule (canonical source of truth)
 # 4. skill-bank/ relative to repo root (legacy fallback for development)
-_SUBMODULE_SKILL_BANK = Path(__file__).parent.parent / "tao-skill-external"
+_SUBMODULE_SKILL_BANK = Path(__file__).parent.parent / "tao-skills-external"
 
 
 def _discover_skill_bank() -> Path:
@@ -689,11 +689,16 @@ class Planner:
                 f"Workflow '{workflow}' has no config.json with stages"
             )
 
+        # Seed context with iteration_defaults from workflow config
+        # (these provide default values for template variables like {min_recall})
+        iter_defaults = workflow_config.get("iteration_defaults", {})
+
         # Build initial context for conditional evaluation
         init_ctx = {
             "storage_root": storage_root,
             "kpi_dataset_uri": eval_dataset_uri,
             "train_dataset_uri": train_dataset_uri,
+            **{k: str(v) for k, v in iter_defaults.items()},
             **extra_args,
         }
 
@@ -716,7 +721,15 @@ class Planner:
             step_id += 1
             dep = [step_id - 1] if step_id > 1 else []
 
-            if wf_stage.get("action"):
+            if wf_stage.get("script"):
+                step = self._build_script_step(
+                    step_id, stage_name, wf_stage, init_ctx, dep,
+                )
+                step["phase"] = "init"
+                steps.append(step)
+                included_stages.add(stage_name)
+                last_init_step_id = step_id
+            elif wf_stage.get("action"):
                 action_name = wf_stage["action"]
                 skill = wf_stage.get("skill", network_arch)
                 merged_overrides = self._merge_stage_overrides(
@@ -767,6 +780,11 @@ class Planner:
                 "prev_annotations_path",
                 f"{prev_storage_root}/training_data/annotations.json"
             ),
+            "prev_train_csv": extra_args.get(
+                "prev_train_csv",
+                f"{prev_storage_root}/training_data/annotations.csv"
+            ),
+            **{k: str(v) for k, v in iter_defaults.items()},
             **extra_args,
         }
 
@@ -799,6 +817,16 @@ class Planner:
                     stage_train_uri
                     or (train_dataset_uri if action == "train" else "")
                 )
+                # Merge stage-level extra_args (from workflow config)
+                # with user-level extra_args, resolving templates
+                stage_extra = dict(extra_args) if extra_args else {}
+                for k, v in wf_stage.get("extra_args", {}).items():
+                    if isinstance(v, str) and "{" in v:
+                        try:
+                            v = v.format(**resolve_ctx)
+                        except KeyError:
+                            pass
+                    stage_extra[k] = v
                 step = self._build_action_step(
                     step_id=step_id,
                     name=stage_name.replace("_", " ").title(),
@@ -810,7 +838,7 @@ class Planner:
                     platform=platform,
                     spec_overrides=merged_overrides,
                     storage_root=storage_root,
-                    extra_args=extra_args,
+                    extra_args=stage_extra,
                     backend_details=backend_details,
                     depends_on=dep,
                 )
