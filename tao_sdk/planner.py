@@ -247,6 +247,52 @@ class SkillBank:
             names |= {p.name for p in type_dir.iterdir() if p.is_dir()}
         return list(names)
 
+    def get_catalog(self) -> list[dict]:
+        """Build a lightweight skill catalog for agent discovery.
+
+        Scans all skill directories and returns a compact index with
+        name, layer, description, actions, tags, and file path for
+        each skill. The agent uses this to pick the right skill, then
+        reads the config.json / .md directly from the path.
+
+        Returns:
+            List of skill summary dicts, sorted by layer then name.
+        """
+        catalog = []
+        layer_dirs = {
+            "applications": self._resolve_dirs("workflow"),
+            "models": [d for d in self._resolve_dirs("model")
+                       if d == "models"],
+            "data": [d for d in self._resolve_dirs("model")
+                     if d == "data"],
+            "platform": self._resolve_dirs("platform"),
+        }
+
+        for layer, dirs in layer_dirs.items():
+            for d in dirs:
+                type_dir = self._path / d
+                if not type_dir.exists():
+                    continue
+                for skill_dir in sorted(type_dir.iterdir()):
+                    if not skill_dir.is_dir():
+                        continue
+                    config_path = skill_dir / "config.json"
+                    if not config_path.exists():
+                        continue
+                    with open(config_path) as f:
+                        config = json.load(f)
+                    entry = {
+                        "name": config.get("name", skill_dir.name),
+                        "layer": layer,
+                        "description": config.get("description", ""),
+                        "actions": list(config.get("actions", {}).keys()),
+                        "tags": config.get("tags", []),
+                        "path": str(skill_dir),
+                    }
+                    catalog.append(entry)
+
+        return catalog
+
 
 class Planner:
     """Generates structured execution plans from user intent.

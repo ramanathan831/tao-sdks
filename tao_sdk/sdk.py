@@ -269,6 +269,28 @@ class TaoExecutionSDK:
         return handler.get_storage_permissions(volume_name, node_group_id)
 
     # -------------------------------------------------------------------
+    # Skill Discovery
+    # -------------------------------------------------------------------
+
+    def list_skills(self) -> list[dict]:
+        """Return a lightweight skill catalog for agent discovery.
+
+        Each entry contains name, layer, description, actions, tags,
+        and the filesystem path where the skill's config.json and .md
+        live. The agent reads those files directly when it needs full
+        detail — no extra SDK call needed.
+
+        Call this at session start to load the catalog into context.
+        Call again if the skill bank changes or the agent needs to refresh.
+
+        Returns:
+            List of skill summary dicts sorted by layer then name.
+        """
+        from tao_sdk.planner import SkillBank
+        skill_bank = SkillBank()
+        return skill_bank.get_catalog()
+
+    # -------------------------------------------------------------------
     # Public API
     # -------------------------------------------------------------------
 
