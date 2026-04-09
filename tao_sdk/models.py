@@ -34,9 +34,13 @@ class Job:
     status: str = "Pending"
     created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     backend_job_id: str = ""
+    parent_job_id: str = ""
+    results_dir: str = ""
+    local_results_dir: str = ""
+    base_checkpoint: str = ""
 
     def to_dict(self):
-        """Serialize to dict for state file persistence."""
+        """Serialize to dict."""
         return {
             "job_id": self.id,
             "network_arch": self.network_arch,
@@ -46,6 +50,10 @@ class Job:
             "status": self.status,
             "created_at": self.created_at,
             "backend_job_id": self.backend_job_id,
+            "parent_job_id": self.parent_job_id,
+            "results_dir": self.results_dir,
+            "local_results_dir": self.local_results_dir,
+            "base_checkpoint": self.base_checkpoint,
         }
 
 

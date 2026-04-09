@@ -43,10 +43,11 @@ class JobMonitor:
     """Daemon thread that polls job status via backend handlers and fires hooks."""
 
     def __init__(self, poll_interval: int = 30, epoch_milestone_interval: int = 10,
-                 state_file: str = "tao_session_state.json"):
+                 state_file: str = "tao_session_state.json", store=None):
         self._poll_interval = poll_interval
         self._epoch_milestone_interval = epoch_milestone_interval
         self._state_file = state_file
+        self._store = store
         self._watched: dict[str, _WatchEntry] = {}
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -117,6 +118,8 @@ class JobMonitor:
         entry.job.status = status
         logger.info("Job %s: %s -> %s", job_id, old_status, status)
 
+        if self._store:
+            self._store.update_job_status(job_id, status)
         self._write_state_file()
 
         if status == "Complete":
@@ -146,6 +149,10 @@ class JobMonitor:
             if (current_epoch > entry.last_epoch and
                     current_epoch % self._epoch_milestone_interval == 0):
                 entry.last_epoch = current_epoch
+                if self._store:
+                    self._store.update_job_status(
+                        job_id, entry.job.status, last_epoch=current_epoch
+                    )
                 self._fire_hook(entry, "on_epoch_milestone",
                                 entry.job, current_epoch, total_epochs)
         except Exception:

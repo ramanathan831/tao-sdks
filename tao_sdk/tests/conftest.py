@@ -33,7 +33,7 @@ def cloud_env(lepton_env, monkeypatch):
 
 @pytest.fixture
 def mock_lepton_handler():
-    """A MagicMock that stands in for _SDKLeptonHandler."""
+    """A MagicMock that stands in for LeptonHandler."""
     handler = MagicMock()
     handler.get_job_name.return_value = "tao-job-00000000-0000-0000-0000"
     handler.normalize_status.side_effect = lambda raw: "Complete" if raw is None else raw
