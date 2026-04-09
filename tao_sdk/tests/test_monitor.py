@@ -1,11 +1,11 @@
 """Tests for tao_sdk.monitor."""
 
-import json
 import time
 
 import pytest
 from unittest.mock import MagicMock, call
 
+from tao_sdk.job_store import JobStore
 from tao_sdk.models import Job
 from tao_sdk.monitor import JobMonitor, _WatchEntry
 
@@ -16,8 +16,14 @@ def state_file(tmp_path):
 
 
 @pytest.fixture
-def monitor(state_file):
-    m = JobMonitor(poll_interval=1, epoch_milestone_interval=10, state_file=state_file)
+def store(tmp_path):
+    return JobStore(db_path=str(tmp_path / "test.db"))
+
+
+@pytest.fixture
+def monitor(state_file, store):
+    m = JobMonitor(poll_interval=1, epoch_milestone_interval=10,
+                   state_file=state_file, store=store)
     yield m
     m.stop()
 
@@ -36,12 +42,9 @@ class TestJobMonitor:
         monitor.unwatch("j-1")
         assert "j-1" not in monitor._watched
 
-    def test_state_file_written_on_watch(self, monitor, sample_job, mock_lepton_handler, state_file):
+    def test_watch_registers_job(self, monitor, sample_job, mock_lepton_handler):
         monitor.watch(sample_job, {}, mock_lepton_handler)
-        with open(state_file) as f:
-            state = json.load(f)
-        assert len(state["active_jobs"]) == 1
-        assert state["active_jobs"][0]["job_id"] == "j-1"
+        assert "j-1" in monitor._watched
 
     def test_start_stop(self, monitor):
         monitor.start()
@@ -175,14 +178,15 @@ class TestJobMonitor:
 
         assert call_count["n"] >= 2
 
-    def test_state_file_updated_on_transition(self, monitor, sample_job, mock_lepton_handler, state_file):
+    def test_store_updated_on_transition(self, monitor, sample_job, mock_lepton_handler, store):
         mock_lepton_handler.get_tao_job_status.return_value = "Running"
         mock_lepton_handler.normalize_status.side_effect = lambda raw: raw
+
+        store.create_job("j-1", "nvdinov2", "train", "ws-1")
 
         monitor.watch(sample_job, {}, mock_lepton_handler)
         entry = monitor._watched["j-1"]
         monitor._check_one("j-1", entry)
 
-        with open(state_file) as f:
-            state = json.load(f)
-        assert state["active_jobs"][0]["status"] == "Running"
+        job = store.get_job("j-1")
+        assert job["status"] == "Running"
