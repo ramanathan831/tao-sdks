@@ -23,101 +23,59 @@ At the start of every session, before running any Python:
 
 Always prefix shell commands with `source .venv/bin/activate &&` to ensure the venv is active.
 
-Skills are auto-loaded from the `tao-skill-marketplace` submodule. No setup needed if the submodule is checked out.
+Skills are auto-loaded from the `tao-skills-external` submodule. No setup needed if the submodule is checked out.
 
 ---
 
-## 3. Skill Catalog
+## 3. Skill Discovery
 
-Brief catalog of available skills. Load the full skill `.md` and `config.json` from the skill bank for detailed docs, actions, args, and defaults.
+At the start of a planning session, call `sdk.list_skills()` to load the current skill catalog:
 
-### Workflow Skills
-
-- **normal-train**: Standard supervised fine-tuning (train, eval, export). Single-step plan.
-- **deft-cosmos-rl**: DEFT pipeline for Cosmos-RL video QA — 8-stage iterative loop (gap analysis → Qwen captioning → Cosmos Predict 2.5 video generation → data merge → training → evaluation). Multi-step plan via `generate_plan(workflow="deft-cosmos-rl")`.
-
-### Model Skills
-
-- **cosmos-rl**: Cosmos-Reason2-8B video QA SFT (train, eval). HF_TOKEN required. TAO model with full spec schema.
-- **clip**: CLIP vision-language (train, eval, export, inference). TAO model.
-- **cosmos-predict-2-5**: Text-to-video generation via Cosmos Predict 2.5. HF_TOKEN required. Args-mode skill.
-- **qwen-caption**: VLM captioning via external Qwen endpoint. Non-TAO.
-- **nim-embedding**: Video embeddings via NIM endpoint. Optional (visualization only).
-
-> **Rule:** Never assume GPU counts, resource shapes, or platform defaults from this catalog. Always check the model skill's `defaults-{action}.json` and `config.json` for authoritative default values. The skill defaults are the source of truth.
-
-### Platform Skills
-
-```yaml
-name: lepton
-type: platform
-description: "DGX Cloud Lepton — managed GPU compute"
-required_credentials:
-  - LEPTON_WORKSPACE_ID (env var)
-  - LEPTON_AUTH_TOKEN (env var)
-optional_credentials:
-  - NGC_KEY (for image pull secrets)
-  - ACCESS_KEY, SECRET_KEY, S3_BUCKET_NAME (for cloud storage)
-  - CLOUD_REGION, S3_ENDPOINT_URL (optional)
-cloud_storage:
-  protocol: "aws"  # Lepton uses S3-compatible storage — always use s3:// URIs
-  uri_format: "s3://{bucket_name}/{path}"
-failure_modes:
-  - image_pull_failure: job stuck Pending >5 min → check NGC_KEY
-  - resource_unavailable: Queueing >15 min → try different resource_shape
-  - auth_failure: immediate exception → refresh LEPTON_AUTH_TOKEN
-  - job_eviction: unexpected Error on shared nodes → retry or use dedicated_node_group
+```python
+from tao_sdk import TaoExecutionSDK
+sdk = TaoExecutionSDK(creds_file='secrets.json')
+catalog = sdk.list_skills()
 ```
 
-### Container Images
+This returns a lightweight index of all available skills with name, layer, description, actions, tags, and the **filesystem path** to each skill. Use this to identify the right skill for the user's intent. Then read the skill's `config.json` and `.md` directly from the path for full detail.
 
-Container images are defined per model skill in `config.json` (`container_image` field):
+Call `sdk.list_skills()` again if the catalog seems stale or the user asks about skills you don't recognize.
 
-```yaml
-cosmos-rl:          nvcr.io/nvidia/tao/tao-toolkit:6.26.3-cosmos-rl
-clip:               nvcr.io/nvidia/tao/tao-toolkit:6.26.3-pyt
-cosmos-predict-2-5: nvcr.io/nvidian/iva/sda-cosmos-predict-2
-qwen-caption:       nvcr.io/nvidian/iva/its-cosmos-sda
-# Image auto-resolved from model skill config.json — user only specifies image= to override
-```
+> **Rule:** Never assume GPU counts, resource shapes, or platform defaults from the catalog. Always read the model skill's `defaults-{action}.json` and `config.json` for authoritative default values. The skill defaults are the source of truth.
 
-### SDK Skill
+### SDK Functions
 
 ```yaml
 name: tao_execution_sdk
-type: sdk
 module: tao_sdk.sdk
 class: TaoExecutionSDK
 
 functions:
-  get_default_specs(network_arch, action) -> dict
-    # Returns default training spec from TAO Core schema
-  create_job(network_arch, workspace_id, train_dataset_uri, eval_dataset_uri="",
-             base_checkpoint="", action="train", specs=None, backend_details=None,
-             hooks=None, image=None) -> Job
-    # Launch a job. image= overrides auto-resolution.
-  get_job(job_id) -> dict
-    # Full job metadata
-  get_job_status(job_id) -> JobStatus
-    # Returns: Pending, Running, Complete, Error, Canceled
-  get_job_logs(job_id, tail=None) -> str
-  cancel_job(job_id) -> bool
-  list_jobs(network_arch=, action=, status=) -> list[dict]
-    # Filter and list jobs
-  get_job_results_dir(job_id) -> str
-    # Cloud URI for results
-  get_failure_analysis(job_id) -> dict
-    # Root cause, OOM detection, suggestions
-  get_checkpoints(job_id) -> list[Checkpoint]  # v1 stub
-  get_volumes() -> list[dict]
-    # Available NFS/Lustre mounts
-  get_job_replicas(job_id) -> list[dict]
-    # Replica-level diagnostics
+  # Skill discovery:
+  list_skills() -> list[dict]
+    # Lightweight skill catalog: name, layer, description, actions, tags, path
+    # Agent reads skill config.json and .md directly from the path
 
   # Planning:
   Planner(sdk).generate_plan(intent=..., network_arch=..., action=..., workflow=None) -> plan dict
   Planner(sdk).render_plan(plan) -> str
   Planner(sdk).update_plan(plan, **overrides) -> plan dict
+
+  # Job lifecycle:
+  create_job(network_arch, workspace_id, train_dataset_uri, ...) -> Job
+  get_job(job_id) -> dict
+  get_job_status(job_id) -> JobStatus  # Pending, Running, Complete, Error, Canceled
+  get_job_logs(job_id, tail=None) -> str
+  cancel_job(job_id) -> bool
+  list_jobs(network_arch=, action=, status=) -> list[dict]
+  get_job_results_dir(job_id) -> str
+  get_failure_analysis(job_id) -> dict
+  get_job_replicas(job_id) -> list[dict]
+  get_volumes() -> list[dict]
+
+  # Dataset validation (S3 only, not Lustre):
+  check_path(uri) -> bool
+  list_path(uri) -> list[str]
 
   # Spec override shorthand — these flat keys are auto-nested under train.*:
   #   num_epochs  -> train.num_epochs
@@ -128,10 +86,7 @@ functions:
   # Inter-step dependencies:
   # Workflow script args may contain {step_results:N} — a runtime reference
   # to the results_dir of step N. The agent_runner resolves these from the
-  # job store (SQLite) before execution. The planner emits these automatically
-  # when a step's input depends on a prior step's output (e.g., gap analysis
-  # needs zero-shot eval results). Jobs are tracked with plan_id + step_id
-  # in the DB so the agent_runner can look up any prior step's results_dir.
+  # job store (SQLite) before execution.
 
   # Execution:
   python -m tao_sdk.agent_runner plan.json [secrets.json] [--step N]
@@ -149,7 +104,7 @@ When the user expresses fine-tuning intent:
    - **Model skill**: read the model's `config.json` for `data_sources` (what files the container will download) and `defaults-{action}.json` for default spec values. Note which spec fields use `{template_var}` references — these are the fields that may need overriding via `extra_args` or `spec_overrides`.
    - **Platform skill** (if needed): read for `required_credentials` and resource shapes.
 
-   Skill configs are in: `tao-skill-marketplace/plugins/tao-claw-plugin/skills/tao-claw/skill-bank/{type}/{name}/`
+   Skill configs are in: `tao-skills-external/{layer}/{name}/` (paths returned by `sdk.list_skills()`)
 3. **Generate plan** — call `generate_plan()` with whatever you have. If prerequisites are missing, the plan will return `ready: False` with `blocking_issues` listing exactly what's needed. Present those to the user. Do NOT guess what's needed — let the planner decide.
 4. **Validate inputs** — once the user provides all required fields, verify datasets exist and understand their structure:
    ```python
@@ -249,7 +204,7 @@ At session start, or when generating a plan:
 After the user confirms the plan:
 
 1. Save the plan: `job_plan.json` (already written during planning)
-2. **Pre-flight check** — before executing each step, read the model skill's `.md` doc (`skill-bank/model/{name}/{name}.md`) for:
+2. **Pre-flight check** — before executing each step, read the model skill's `.md` doc (path from `sdk.list_skills()`) for:
    - **Error patterns**: known failure modes and their fixes (e.g., batch size constraints, memory limits, data format requirements)
    - **Constraints**: validate the step's spec values against documented constraints. For example, if the skill documents that `train_batch_per_replica <= total_samples / dp_shard_size`, check whether the plan's values satisfy this given the dataset size and GPU count.
    - **Proactively fix** any spec values that would hit a documented error pattern — adjust them in the plan before launching the job, and inform the user of the adjustment.

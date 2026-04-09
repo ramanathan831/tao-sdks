@@ -363,6 +363,60 @@ class TestSkillBankPackages:
 
 
 # ---------------------------------------------------------------------------
+# SkillBank — catalog API
+# ---------------------------------------------------------------------------
+
+class TestSkillBankCatalog:
+
+    def test_get_catalog_returns_all_skills(self, skill_bank):
+        catalog = skill_bank.get_catalog()
+        assert len(catalog) >= 10
+        names = {s["name"] for s in catalog}
+        assert "cosmos-rl" in names
+        assert "siglip-embed" in names
+        assert "deft-vcn-aoi" in names
+        assert "lepton" in names
+
+    def test_catalog_entries_have_required_fields(self, skill_bank):
+        catalog = skill_bank.get_catalog()
+        for entry in catalog:
+            assert "name" in entry
+            assert "layer" in entry
+            assert "description" in entry
+            assert "actions" in entry
+            assert "tags" in entry
+            assert "path" in entry
+            assert entry["layer"] in ("applications", "models", "data", "platform")
+
+    def test_catalog_has_descriptions(self, skill_bank):
+        catalog = skill_bank.get_catalog()
+        for entry in catalog:
+            assert entry["description"], f"{entry['name']} missing description"
+
+    def test_catalog_has_tags(self, skill_bank):
+        catalog = skill_bank.get_catalog()
+        for entry in catalog:
+            assert entry["tags"], f"{entry['name']} missing tags"
+
+    def test_catalog_layer_classification(self, skill_bank):
+        catalog = skill_bank.get_catalog()
+        by_layer = {}
+        for s in catalog:
+            by_layer.setdefault(s["layer"], []).append(s["name"])
+        assert "cosmos-rl" in by_layer["models"]
+        assert "siglip-embed" in by_layer["data"]
+        assert "deft-vcn-aoi" in by_layer["applications"]
+        assert "lepton" in by_layer["platform"]
+
+    def test_catalog_paths_exist(self, skill_bank):
+        catalog = skill_bank.get_catalog()
+        import os
+        for entry in catalog:
+            assert os.path.isdir(entry["path"]), f"Path missing: {entry['path']}"
+            assert os.path.isfile(os.path.join(entry["path"], "config.json"))
+
+
+# ---------------------------------------------------------------------------
 # Planner — skill-aware plan generation
 # ---------------------------------------------------------------------------
 
