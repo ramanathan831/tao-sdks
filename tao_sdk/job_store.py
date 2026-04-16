@@ -36,7 +36,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     network_arch TEXT NOT NULL,
     action TEXT NOT NULL,
     workspace_id TEXT NOT NULL,
-    backend_type TEXT DEFAULT 'lepton',
+    backend_type TEXT DEFAULT '',
     backend_job_id TEXT DEFAULT '',
     status TEXT DEFAULT 'Pending',
     parent_job_id TEXT REFERENCES jobs(job_id),
@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     plan_id TEXT DEFAULT '',
     step_id INTEGER DEFAULT 0,
     last_epoch INTEGER DEFAULT 0,
+    instance_id TEXT DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -102,6 +103,7 @@ class JobStore:
         for col, ddl in [
             ("plan_id", "TEXT DEFAULT ''"),
             ("step_id", "INTEGER DEFAULT 0"),
+            ("instance_id", "TEXT DEFAULT ''"),
         ]:
             if col not in columns:
                 self._conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} {ddl}")
@@ -121,7 +123,7 @@ class JobStore:
         network_arch: str,
         action: str,
         workspace_id: str,
-        backend_type: str = "lepton",
+        backend_type: str = "",
         backend_job_id: str = "",
         status: str = "Pending",
         parent_job_id: str | None = None,
@@ -379,7 +381,7 @@ class JobStore:
                 network_arch=entry.get("network_arch", ""),
                 action=entry.get("action", ""),
                 workspace_id=entry.get("workspace_id", ""),
-                backend_type=entry.get("backend_type", "lepton"),
+                backend_type=entry.get("backend_type", ""),
                 backend_job_id=entry.get("backend_job_id", ""),
                 status=entry.get("status", "Unknown"),
                 created_at=entry.get("created_at", _now()),

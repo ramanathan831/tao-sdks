@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tao-sdk-brev"
+version = "0.1.0"
+description = "Brev platform handler for TAO SDK — run jobs on Brev GPU instances"
+requires-python = ">=3.10"
+dependencies = [
+    "tao-sdk>=0.1.0",
+]
+
+[project.entry-points."tao_sdk.handlers"]
+brev = "tao_sdk_brev:BrevHandler"
+
+[tool.setuptools.packages.find]
+include = ["tao_sdk_brev*"]
