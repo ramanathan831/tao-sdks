@@ -19,7 +19,7 @@ import logging
 import os
 import uuid
 
-from tao_sdk.handlers.lepton import LeptonHandler
+from tao_sdk.handlers.registry import get_handler_class
 from tao_sdk.job_store import JobStore
 from tao_sdk.models import Checkpoint, CredentialError, Job, JobStatus
 from tao_sdk.monitor import JobMonitor
@@ -27,9 +27,9 @@ from tao_sdk.monitor import JobMonitor
 logger = logging.getLogger(__name__)
 
 # Credential keys recognized by the SDK.
-# Required keys must be present (from file, env var, or constructor arg).
-# Optional keys are used if available.
-REQUIRED_CRED_KEYS = ("LEPTON_WORKSPACE_ID", "LEPTON_AUTH_TOKEN")
+# Platform-specific required keys are validated lazily when a handler is
+# constructed (via handler.from_credentials). These optional keys are
+# used by _build_cloud_metadata for S3/cloud storage.
 OPTIONAL_CRED_KEYS = (
     "NGC_KEY",
     "ACCESS_KEY",
@@ -38,7 +38,10 @@ OPTIONAL_CRED_KEYS = (
     "S3_BUCKET_NAME",
     "CLOUD_REGION",
 )
-ALL_CRED_KEYS = REQUIRED_CRED_KEYS + OPTIONAL_CRED_KEYS
+# Legacy: keep ALL_CRED_KEYS for backward compat with _load_credentials
+ALL_CRED_KEYS = (
+    "LEPTON_WORKSPACE_ID", "LEPTON_AUTH_TOKEN",
+) + OPTIONAL_CRED_KEYS
 
 
 def load_job_config(config_file: str) -> dict:
@@ -165,25 +168,17 @@ class TaoExecutionSDK:
 
         Credentials are resolved in priority order (highest wins):
             1. Constructor args (workspace_id, auth_token)
-            2. Environment variables (LEPTON_WORKSPACE_ID, LEPTON_AUTH_TOKEN, ...)
+            2. Environment variables
             3. Credentials file (creds_file param or TAONEXT_CREDS_FILE env var)
 
+        Platform-specific credential validation happens lazily when a
+        handler is first constructed (not at SDK init time).
+
         Args:
-            workspace_id: Lepton workspace ID override.
-            auth_token: Lepton auth token override.
+            workspace_id: Workspace ID override (platform-specific).
+            auth_token: Auth token override (platform-specific).
             creds_file: Path to a JSON credentials file. Alternatively set
-                TAONEXT_CREDS_FILE env var. File format::
-
-                    {
-                        "LEPTON_WORKSPACE_ID": "...",
-                        "LEPTON_AUTH_TOKEN": "...",
-                        "NGC_KEY": "...",
-                        "AWS_ACCESS_KEY_ID": "...",
-                        "AWS_SECRET_ACCESS_KEY": "...",
-                        "S3_ENDPOINT_URL": "...",    (optional)
-                        "S3_BUCKET_NAME": "..."
-                    }
-
+                TAONEXT_CREDS_FILE env var.
             poll_interval: Seconds between status polls for monitored jobs.
             epoch_milestone_interval: Fire on_epoch_milestone hook every N epochs.
             state_file: Path to the JSON state file for job persistence.
@@ -191,23 +186,18 @@ class TaoExecutionSDK:
         # Load credentials: file first, env vars override, constructor args win
         self._creds = _load_credentials(creds_file)
 
-        self._workspace_id = workspace_id or self._creds.get("LEPTON_WORKSPACE_ID", "")
-        self._auth_token = auth_token or self._creds.get("LEPTON_AUTH_TOKEN", "")
+        # Apply explicit constructor overrides into the creds dict
+        if workspace_id:
+            self._creds["LEPTON_WORKSPACE_ID"] = workspace_id
+        if auth_token:
+            self._creds["LEPTON_AUTH_TOKEN"] = auth_token
 
-        if not self._workspace_id:
-            raise CredentialError(
-                "Missing required credential: LEPTON_WORKSPACE_ID\n"
-                "Set this environment variable, pass creds_file, or provide workspace_id."
-            )
-        if not self._auth_token:
-            raise CredentialError(
-                "Missing required credential: LEPTON_AUTH_TOKEN\n"
-                "Set this environment variable, pass creds_file, or provide auth_token."
-            )
+        # Backward compat: expose workspace_id for planner/agent_runner
+        self._workspace_id = self._creds.get("LEPTON_WORKSPACE_ID", "")
 
-        self._lepton_handler = LeptonHandler(
-            self._workspace_id, self._auth_token, creds=self._creds
-        )
+        # Handlers are constructed lazily via _get_handler()
+        self._handlers: dict[str, object] = {}
+
         db_path = state_file.replace(".json", ".db") if state_file.endswith(".json") else state_file + ".db"
         self._store = JobStore(db_path=db_path)
         self._monitor = JobMonitor(
@@ -224,48 +214,34 @@ class TaoExecutionSDK:
     # -------------------------------------------------------------------
 
     def _get_handler(self, backend_type: str):
-        """Return the appropriate SDK handler for the given backend."""
-        if backend_type == "lepton":
-            return self._lepton_handler
-        raise NotImplementedError(
-            f"Backend '{backend_type}' not yet supported. Available: lepton"
-        )
+        """Return the appropriate SDK handler for the given backend.
 
-    def _create_cloud_storage(self):
-        """Cloud storage adapter for path_from_format existence checks."""
-        fs = self._get_fs()
+        Handlers are constructed lazily on first use via the handler
+        registry (entry points or fallback imports).
+        """
+        if backend_type not in self._handlers:
+            cls = get_handler_class(backend_type)
+            self._handlers[backend_type] = cls.from_credentials(self._creds)
+        return self._handlers[backend_type]
 
-        class _CloudStorage:
-            def is_file(self, path):
-                try:
-                    return fs.exists(path) and not fs.isdir(path)
-                except Exception:
-                    return False
-
-            def is_folder(self, path):
-                try:
-                    return fs.isdir(path)
-                except Exception:
-                    return False
-
-        return _CloudStorage()
-
-    def get_volumes(self, node_group_id: str | None = None) -> list[dict]:
+    def get_volumes(self, node_group_id: str | None = None,
+                    backend_type: str = "lepton") -> list[dict]:
         """Query available NFS/Lustre volumes from the compute backend.
 
         Returns list of dicts with name, from_path, type.
         """
-        handler = self._get_handler("lepton")
-        return handler.get_node_group_volumes(node_group_id)
+        handler = self._get_handler(backend_type)
+        return handler.get_volumes(node_group_id)
 
     def get_storage_permissions(
         self, volume_name: str, node_group_id: str,
+        backend_type: str = "lepton",
     ) -> list[dict]:
         """Query storage permissions for a volume on a node group.
 
         Returns list of dicts with path_prefix, allowed_users, nodegroup_id.
         """
-        handler = self._get_handler("lepton")
+        handler = self._get_handler(backend_type)
         return handler.get_storage_permissions(volume_name, node_group_id)
 
     # -------------------------------------------------------------------
@@ -294,13 +270,14 @@ class TaoExecutionSDK:
     # Public API
     # -------------------------------------------------------------------
 
-    def create_job(self, network_arch: str, workspace_id: str,
-                   train_dataset_uri: str, eval_dataset_uri: str = "",
+    def create_job(self, network_arch: str, workspace_id: str = "",
+                   train_dataset_uri: str = "", eval_dataset_uri: str = "",
                    base_checkpoint: str = "", action: str = "train",
                    specs: dict = None, backend_details: dict = None,
                    hooks: dict = None, image: str = None,
                    data_format: str = None,
                    docker_env_vars: dict = None,
+                   script_runner: dict = None,
                    job_id: str = None,
                    plan_id: str = "", step_id: int = 0) -> Job:
         """Create and submit a TAO job.
@@ -348,6 +325,22 @@ class TaoExecutionSDK:
             self._creds,
         )
 
+        # Auto-inject container env vars from SDK credentials.
+        # Maps credential keys to the env var names containers expect.
+        _CRED_TO_ENV = {
+            "ACCESS_KEY": "AWS_ACCESS_KEY_ID",
+            "SECRET_KEY": "AWS_SECRET_ACCESS_KEY",
+            "S3_ENDPOINT_URL": "AWS_ENDPOINT_URL",
+            "HF_TOKEN": "HF_TOKEN",
+            "NGC_KEY": "NGC_KEY",
+        }
+        if docker_env_vars is None:
+            docker_env_vars = {}
+        for cred_key, env_key in _CRED_TO_ENV.items():
+            val = self._creds.get(cred_key, os.environ.get(cred_key, ""))
+            if val and env_key not in docker_env_vars:
+                docker_env_vars[env_key] = val
+
         # Compute results_dir and local equivalent for the store
         bucket = self._creds.get("S3_BUCKET_NAME", "")
         results_dir = f"s3://{bucket}/results/{job_id}" if bucket else ""
@@ -356,8 +349,7 @@ class TaoExecutionSDK:
             after_proto = results_dir.split("://", 1)[1]
             local_results_dir = "/" + after_proto.split("/", 1)[1] if "/" in after_proto else ""
 
-        # Pre-register job in the store so _inject_datasets_into_specs
-        # can use resolve_spec_param for config-driven spec_params.
+        # Register job in the store
         self._store.create_job(
             job_id=job_id, network_arch=network_arch, action=action,
             workspace_id=workspace_id, backend_type=backend_type,
@@ -366,60 +358,49 @@ class TaoExecutionSDK:
             plan_id=plan_id, step_id=step_id,
         )
 
-        # Inject dataset URIs and results_dir into specs
-        # data_sources comes from skill config (via backend_details), not TAO Core
-        skill_data_sources = backend_details.get("data_sources") or {}
-        cloud_storage = self._create_cloud_storage()
-        final_specs = self._inject_datasets_into_specs(
-            specs or {}, network_arch, action, job_id,
-            train_dataset_uri, eval_dataset_uri,
-            bucket,
-            data_format=data_format,
-            cloud_storage=cloud_storage,
-            data_sources=skill_data_sources,
-        )
-
-        # Apply spec_params from skill config.json, mirroring FTMS's infer_params.
-        # The JobStore resolves each inference function from stored job context.
-        spec_params = backend_details.get("spec_params", {}).get(action, {})
-        if spec_params:
-            try:
-                for spec_key, inference_fn in spec_params.items():
-                    resolved = self._store.resolve_spec_param(job_id, inference_fn)
-                    if resolved is None:
-                        continue
-                    parts = spec_key.split(".")
-                    target = final_specs
-                    for part in parts[:-1]:
-                        if part not in target:
-                            target[part] = {}
-                        target = target[part]
-                    target[parts[-1]] = resolved
-                    logger.info("spec_params: set %s = %s", spec_key, resolved)
-            except Exception as e:
-                logger.warning("Failed to apply spec_params: %s", e)
+        # Agent passes fully resolved specs — no injection needed.
+        # Set results_dir in specs if not already present.
+        final_specs = dict(specs or {})
+        if results_dir and not final_specs.get("results_dir"):
+            final_specs["results_dir"] = results_dir
 
         resource_shape = backend_details.get("resource_shape")
         dedicated_node_group = backend_details.get("dedicated_node_group")
         num_nodes = backend_details.get("num_nodes", 1)
         entrypoint = backend_details.get("entrypoint")
-        gpu_spec_key = backend_details.get("gpu_spec_key")
         mounts = backend_details.get("mounts")
 
+        # Build entrypoint from script_runner config if provided.
+        # The agent passes a script_runner dict with command, inputs, outputs.
+        # The SDK inlines script_runner.py into a heredoc for the container.
+        if not entrypoint and script_runner:
+            from tao_sdk.entrypoint import build_script_runner_entrypoint
+            mount_path, auto_mounts = handler.get_mount_objects()
+            if auto_mounts and not mounts:
+                mounts = auto_mounts
+                backend_details["mounts"] = mounts
+            entrypoint = build_script_runner_entrypoint(
+                script_runner, final_specs, job_id, mount_path,
+            )
+
+        if not entrypoint:
+            raise ValueError(
+                "No entrypoint or script_runner provided. Pass script_runner={'command': ...} "
+                "with the skill's action command, or provide a pre-built entrypoint in backend_details."
+            )
+
         # Auto-resolve resource shape if not explicitly set.
-        if not resource_shape and backend_type == "lepton":
+        if not resource_shape:
             step_type = backend_details.get("step_type", "gpu")
             if step_type == "cpu":
                 cpu_preference = backend_details.get("cpu_shape_preference")
-                resource_shape, dedicated_node_group = self._resolve_cpu_shape(
-                    handler, dedicated_node_group, preference=cpu_preference
+                resource_shape, dedicated_node_group = handler.resolve_cpu_shape(
+                    dedicated_node_group, preference=cpu_preference
                 )
             else:
-                num_gpus = backend_details.get("num_gpus") or self._resolve_num_gpus(
-                    final_specs, action, network_arch, gpu_spec_key
-                )
-                resource_shape, dedicated_node_group = self._resolve_resource_shape(
-                    handler, num_gpus, dedicated_node_group
+                num_gpus = backend_details.get("num_gpus", 1)
+                resource_shape, dedicated_node_group = handler.resolve_resource_shape(
+                    num_gpus, dedicated_node_group
                 )
 
         logger.info("Creating job %s: %s/%s on %s (shape=%s, node_group=%s)",
@@ -567,26 +548,7 @@ class TaoExecutionSDK:
             return False
 
         handler = self._get_handler(job.backend_type)
-
-        # Lepton appends a random suffix to job names (e.g., -f85x).
-        # The delete API requires the actual Lepton ID, not just the
-        # name we submitted. Fetch the real ID from the Lepton job object.
-        if job.backend_type == "lepton":
-            lepton_job = handler.get_lepton_job(handler.get_job_name(job_id))
-            if lepton_job:
-                actual_id = lepton_job.status.job_name
-                try:
-                    handler.api_client.job.delete(actual_id)
-                    success = True
-                    logger.info("Job %s canceled (lepton id: %s)", job_id, actual_id)
-                except Exception as e:
-                    logger.error("Failed to cancel job %s: %s", job_id, e)
-                    success = False
-            else:
-                logger.warning("cancel_job: Lepton job %s not found", job_id)
-                success = False
-        else:
-            success = handler.delete(job_id)
+        success = handler.cancel_job(job_id)
 
         if success:
             job.status = "Canceled"
@@ -730,333 +692,6 @@ class TaoExecutionSDK:
     # -------------------------------------------------------------------
     # Internal helpers
     # -------------------------------------------------------------------
-
-    @staticmethod
-    def _inject_datasets_into_specs(specs: dict, network_arch: str, action: str,
-                                     job_id: str, train_dataset_uri: str,
-                                     eval_dataset_uri: str,
-                                     bucket_name: str,
-                                     data_format: str = None,
-                                     cloud_storage=None,
-                                     data_sources: dict = None) -> dict:
-        """Inject dataset URIs and results_dir into the spec dict.
-
-        Replicates the data_sources resolution logic from TAO Core's
-        apply_data_source_config (infer_data_sources.py). The SDK cannot
-        reuse that function directly because it depends on MongoDB for
-        dataset/workspace metadata and FTMS job context. This method
-        handles the subset of logic needed for direct-path dataset URIs.
-
-        Supports:
-          - Mapping-based configs (e.g., clip, nvdinov2)
-          - Flat configs with 'path' (e.g., cosmos-rl annotation_path)
-          - path_from_format resolution with cloud existence checks
-          - Tar-to-folder fallback (videos.tar.gz -> videos/)
-
-        Does NOT support (requires FTMS infrastructure):
-          - Dataset UUID resolution (legacy dataset_id approach)
-          - Parent job spec copying (parent_action_rules)
-          - Dataset-convert job resolution
-          - Dynamic config adjustments
-
-        Args:
-            specs: The spec dict (default specs + user overrides).
-            network_arch: Model name (used to load network config).
-            action: TAO action ('train', 'eval', etc.).
-            job_id: Job ID (used to construct results_dir).
-            train_dataset_uri: Training dataset URI.
-            eval_dataset_uri: Evaluation dataset URI.
-            bucket_name: S3 bucket name for results_dir.
-            data_format: Dataset format override. If None, auto-detected
-                from the network config's api_params.formats[0].
-            cloud_storage: Optional cloud storage client with is_file(path)
-                and is_folder(path) methods for existence checks. If None,
-                path_from_format lists use the first candidate.
-
-        Returns:
-            Updated spec dict with dataset paths and results_dir injected.
-        """
-        import copy
-        specs = copy.deepcopy(specs)
-
-        # data_sources from skill config (passed as parameter)
-        data_sources = data_sources or {}
-        action_sources = data_sources.get(action, data_sources.get("train", {}))
-
-        # Map source names to URIs
-        uri_map = {
-            "train_datasets": train_dataset_uri,
-            "train_dataset": train_dataset_uri,
-            "eval_dataset": eval_dataset_uri,
-            "inference_dataset": eval_dataset_uri,
-            "calibration_dataset": "",
-        }
-
-        for spec_path, source_config in action_sources.items():
-            source_name = source_config.get("source", "")
-            # Skip non-dataset sources (e.g., parent_job_specs)
-            if source_name not in uri_map:
-                continue
-            base_uri = uri_map.get(source_name, "")
-            if not base_uri:
-                continue
-
-            mapping = source_config.get("mapping", {})
-
-            if mapping:
-                # Mapping-based structure: spec_path is a container with sub-fields
-                entry = {}
-                for field_name, field_config in mapping.items():
-                    if isinstance(field_config, dict):
-                        path_suffix = field_config.get("path", "")
-                        optional = field_config.get("optional", False)
-                        if path_suffix:
-                            entry[field_name] = f"{base_uri}/{path_suffix}"
-                        elif not optional:
-                            entry[field_name] = base_uri
-                    else:
-                        entry[field_name] = base_uri
-
-                if entry:
-                    parts = spec_path.split(".")
-                    target = specs
-                    for part in parts[:-1]:
-                        if part not in target:
-                            target[part] = {}
-                        target = target[part]
-
-                    if source_config.get("multiple_sources", False):
-                        target[parts[-1]] = [entry]
-                    else:
-                        target[parts[-1]] = entry
-            else:
-                # Flat structure: spec_path is a leaf field directly
-                path_suffix = source_config.get("path", "")
-                # Resolve {variable} templates from specs (e.g. "{eval_dataset_annotation}")
-                if path_suffix and "{" in path_suffix:
-                    try:
-                        path_suffix = path_suffix.format(**specs)
-                    except KeyError:
-                        pass
-
-                if not path_suffix:
-                    # Resolve via path_from_format (matches TAO Core logic
-                    # in infer_data_sources.py lines 1041-1079)
-                    for path_key in ["path_from_type", "path_from_format",
-                                     "path_from_intent", "path_from_source",
-                                     "path_from_model_type"]:
-                        if path_key not in source_config:
-                            continue
-                        path_options = source_config[path_key]
-
-                        # Determine lookup key based on path_key type
-                        if path_key == "path_from_format":
-                            lookup_key = data_format
-                        else:
-                            lookup_key = None
-
-                        # Look up candidates for this format
-                        if lookup_key and lookup_key in path_options:
-                            path_config = path_options[lookup_key]
-                        else:
-                            # Wildcard fallback
-                            path_config = path_options.get("*")
-                            if path_config is None:
-                                continue
-
-                        # path_config may be a list of candidates (fallback
-                        # mechanism). TAO Core checks cloud storage for each
-                        # and picks the first that exists. We do the same if
-                        # a cloud_storage client is provided.
-                        if isinstance(path_config, list):
-                            if cloud_storage:
-                                # Parse bucket/prefix from base_uri
-                                uri_path = base_uri.split("://", 1)[-1]
-                                prefix = uri_path.strip("/")
-
-                                resolved = None
-                                for candidate in path_config:
-                                    cloud_path = f"{prefix}/{candidate}" if prefix else candidate
-                                    # Check tar file
-                                    if cloud_storage.is_file(cloud_path):
-                                        resolved = candidate
-                                        break
-                                    # Check extracted folder (videos.tar.gz -> videos/)
-                                    if candidate.endswith((".tar.gz", ".tar")):
-                                        folder = candidate.replace(".tar.gz", "").replace(".tar", "")
-                                        folder_path = f"{prefix}/{folder}" if prefix else folder
-                                        if cloud_storage.is_folder(folder_path):
-                                            resolved = folder
-                                            break
-                                path_suffix = resolved if resolved else path_config[0]
-                            else:
-                                path_suffix = path_config[0]
-                        else:
-                            path_suffix = path_config
-                        break
-
-                value = f"{base_uri.rstrip('/')}/{path_suffix}" if path_suffix else base_uri
-
-                # Set the leaf value in specs — but don't overwrite if already
-                # set to a remote URI (user provided via spec_overrides)
-                parts = spec_path.split(".")
-                target = specs
-                for part in parts[:-1]:
-                    if part not in target:
-                        target[part] = {}
-                    target = target[part]
-                existing = target.get(parts[-1], "")
-                if existing and "://" in str(existing):
-                    # Already set to a URI (from spec_overrides) — don't overwrite
-                    continue
-                target[parts[-1]] = value
-
-        # Inject results_dir
-        if bucket_name:
-            # Pattern: s3://{bucket}/results/{job_id}
-            specs["results_dir"] = f"s3://{bucket_name}/results/{job_id}"
-
-        return specs
-
-    @staticmethod
-    def _resolve_resource_shape(handler, num_gpus: int,
-                                preferred_node_group: str = None) -> tuple[str, str]:
-        """Match a num_gpus request to an available Lepton resource shape.
-
-        Queries the workspace's available instances and finds a shape whose
-        gpu_count matches the requested num_gpus. Prefers the preferred_node_group
-        if given, otherwise picks the first match.
-
-        Args:
-            handler: The Lepton handler instance.
-            num_gpus: Number of GPUs requested.
-            preferred_node_group: Optional node group preference.
-
-        Returns:
-            Tuple of (resource_shape, dedicated_node_group). Either may be None
-            if no match is found — the job will be submitted without a shape
-            and Lepton will assign from the default pool.
-        """
-        try:
-            instances = handler.get_available_instances()
-        except Exception:
-            logger.warning("Failed to query available instances — submitting without resource_shape")
-            return None, preferred_node_group
-
-        if not instances:
-            logger.warning("No available instances returned — submitting without resource_shape")
-            return None, preferred_node_group
-
-        # Find matching shapes
-        matches = []
-        for platform_id, info in instances.items():
-            if info.get("gpu_count") == num_gpus:
-                matches.append(info)
-
-        if not matches:
-            # Try to find the closest match with >= requested GPUs
-            for platform_id, info in instances.items():
-                count = info.get("gpu_count", 0)
-                if count and count >= num_gpus:
-                    matches.append(info)
-            if matches:
-                matches.sort(key=lambda x: x.get("gpu_count", 0))
-
-        if not matches:
-            logger.warning("No instance with %d GPUs found — submitting without resource_shape. "
-                           "Available GPU counts: %s",
-                           num_gpus,
-                           sorted(set(i.get("gpu_count", 0) for i in instances.values())))
-            return None, preferred_node_group
-
-        # Prefer the preferred_node_group if specified
-        if preferred_node_group:
-            for m in matches:
-                if m.get("cluster") == preferred_node_group:
-                    logger.info("Resolved resource_shape=%s on node_group=%s for %d GPUs",
-                                m["gpu_type"], m["cluster"], num_gpus)
-                    return m["gpu_type"], m["cluster"]
-
-        # Pick first match
-        best = matches[0]
-        logger.info("Resolved resource_shape=%s on node_group=%s for %d GPUs",
-                     best["gpu_type"], best["cluster"], num_gpus)
-        return best["gpu_type"], best["cluster"]
-
-    @staticmethod
-    def _resolve_cpu_shape(handler, preferred_node_group: str = None,
-                           preference: list[str] | None = None) -> tuple[str | None, str | None]:
-        """Find an appropriate CPU resource shape from available shapes.
-
-        Queries the node group shapes and picks a CPU shape based on
-        the preference list (from the platform skill's resource_defaults).
-
-        Args:
-            handler: Lepton handler instance.
-            preferred_node_group: Optional node group preference.
-            preference: Ordered list of preferred CPU shape names
-                (from platform skill's cpu_shape_preference).
-
-        Returns:
-            Tuple of (resource_shape, node_group_id).
-        """
-        try:
-            ngs = handler.api_client.nodegroup.list_all()
-            if not ngs:
-                return None, preferred_node_group
-            ng_id = preferred_node_group or ngs[0].metadata.id_
-            shapes = handler.get_shapes_for_node_group(ng_id)
-        except Exception:
-            logger.warning("Failed to query shapes for CPU resolution")
-            return None, preferred_node_group
-
-        cpu_shapes = {}
-        for s in shapes:
-            if isinstance(s, dict):
-                name = s.get("metadata", {}).get("id", "")
-                if name.startswith("cpu."):
-                    cpu_shapes[name] = s
-
-        for preferred in (preference or []):
-            if preferred in cpu_shapes:
-                logger.info("Resolved CPU shape: %s on node_group=%s", preferred, ng_id)
-                return preferred, ng_id
-
-        if cpu_shapes:
-            first = next(iter(cpu_shapes))
-            logger.info("Resolved CPU shape: %s on node_group=%s (first available)", first, ng_id)
-            return first, ng_id
-
-        logger.warning("No CPU shapes available on node_group=%s", ng_id)
-        return None, preferred_node_group
-
-    @staticmethod
-    def _resolve_num_gpus(specs: dict, action: str, network_arch: str,
-                          gpu_spec_key: str | None = None) -> int:
-        """Extract GPU count from specs.
-
-        Uses the skill-provided gpu_spec_key when available. Falls back
-        to TAO Core's get_num_gpus_from_spec for legacy models.
-        """
-        if gpu_spec_key:
-            # Read directly from the spec using dot-notation key
-            parts = gpu_spec_key.split(".")
-            value = specs
-            for part in parts:
-                if isinstance(value, dict):
-                    value = value.get(part)
-                else:
-                    value = None
-                    break
-            if isinstance(value, int) and value > 0:
-                return value
-
-        # Check specs for common GPU count keys (non-TAO config defaults)
-        for key in ("gpu_count", "num_gpus"):
-            if isinstance(specs.get(key), int) and specs[key] > 0:
-                return specs[key]
-
-        return 1
 
     @staticmethod
     def _build_cloud_metadata(workspace_id: str, train_dataset_uri: str,

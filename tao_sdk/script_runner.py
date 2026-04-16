@@ -44,6 +44,170 @@ def _is_remote(path: str) -> bool:
     return "://" in str(path)
 
 
+def _is_ngc(path: str) -> bool:
+    return str(path).startswith("ngc://")
+
+
+def _is_hf(path: str) -> bool:
+    return str(path).startswith("hf_model://") or str(path).startswith("hf_dataset://")
+
+
+def download_ngc_model(ngc_path: str, destination: str):
+    """Download a model from NGC Model Registry using the NGC SDK.
+
+    The NGC SDK (ngcsdk) is pre-installed in TAO toolkit containers.
+
+    Args:
+        ngc_path: NGC URI in format 'ngc://org/team/model:version'
+                  or just 'org/team/model:version'.
+        destination: Local directory to download to.
+    """
+    # Strip ngc:// prefix if present
+    model_path = ngc_path.replace("ngc://", "")
+
+    ngc_key = os.environ.get("NGC_KEY", "")
+    if not ngc_key:
+        raise ValueError("NGC_KEY environment variable required for NGC model download")
+
+    os.makedirs(destination, exist_ok=True)
+
+    # Check if already downloaded
+    if os.listdir(destination):
+        logger.info("NGC model already present at %s", destination)
+        return destination
+
+    # Parse org/team/model:version
+    parts = model_path.split("/")
+    if len(parts) == 3:
+        org, team, model_ver = parts
+    elif len(parts) == 2:
+        org, model_ver = parts
+        team = ""
+    else:
+        raise ValueError(f"Invalid NGC path format: {model_path}")
+
+    from ngcsdk import Client
+    clt = Client()
+    try:
+        clt.configure(api_key=ngc_key, org_name=org, team_name=team)
+    except Exception as e:
+        # Org validation may fail if the key isn't from this org.
+        # For public models (e.g., nvidia/tao/*), continue with the
+        # unconfigured client — it can still download public models.
+        # This matches TAO Core's allow_fallback pattern.
+        if "Invalid org" in str(e) or "Invalid team" in str(e) or "doesn't match" in str(e):
+            logger.info("NGC key not from org '%s', continuing with unconfigured client "
+                        "(public model download)", org)
+        else:
+            raise
+    clt.registry.model.download_version(model_path, destination=destination)
+    logger.info("Downloaded NGC model: %s → %s", model_path, destination)
+    return destination
+
+
+def download_hf_model(hf_path: str, destination: str):
+    """Download a model or dataset from HuggingFace Hub.
+
+    Args:
+        hf_path: HuggingFace URI in format 'hf_model://org/model'
+                 or 'hf_dataset://org/dataset'.
+        destination: Local directory to download to.
+    """
+    is_dataset = hf_path.startswith("hf_dataset://")
+    repo_id = hf_path.replace("hf_model://", "").replace("hf_dataset://", "")
+
+    hf_token = os.environ.get("HF_TOKEN", "")
+
+    os.makedirs(destination, exist_ok=True)
+
+    # Check if already downloaded
+    if os.listdir(destination):
+        logger.info("HF model already present at %s", destination)
+        return destination
+
+    try:
+        from huggingface_hub import snapshot_download
+        kwargs = {
+            "repo_id": repo_id,
+            "local_dir": destination,
+        }
+        if is_dataset:
+            kwargs["repo_type"] = "dataset"
+        if hf_token:
+            kwargs["token"] = hf_token
+        snapshot_download(**kwargs)
+        logger.info("Downloaded HF model: %s → %s", repo_id, destination)
+    except ImportError:
+        raise RuntimeError(
+            "huggingface_hub not installed. Run: pip install huggingface_hub"
+        )
+
+    return destination
+
+
+def download_remote(remote_path: str, local_path: str):
+    """Route download to the correct handler based on URI scheme.
+
+    Supports: s3://, ngc://, hf_model://, hf_dataset://
+    """
+    if _is_ngc(remote_path):
+        return download_ngc_model(remote_path, local_path)
+    elif _is_hf(remote_path):
+        return download_hf_model(remote_path, local_path)
+    else:
+        # S3 / fsspec (existing behavior)
+        download_file(remote_path, local_path)
+        return local_path
+
+
+def _download_ptm_from_specs(specs: dict, results_dir: str, _prefix: str = ""):
+    """Scan spec values for NGC/HuggingFace URIs and download them.
+
+    Recursively walks the spec dict. When a value starts with ngc:// or
+    hf_model://, downloads the model to a local path inside the container
+    and rewrites the spec value to the local path.
+
+    This mirrors TAO Core's download_files_from_spec() behavior for
+    pretrained model resolution.
+    """
+    if not isinstance(specs, dict):
+        return
+
+    for key, value in specs.items():
+        full_key = f"{_prefix}.{key}" if _prefix else key
+
+        if isinstance(value, dict):
+            _download_ptm_from_specs(value, results_dir, full_key)
+        elif isinstance(value, str) and (_is_ngc(value) or _is_hf(value)):
+            # Download to a deterministic local path
+            safe_key = full_key.replace(".", "_")
+            local_dir = os.path.join(results_dir, "ptm", safe_key)
+            logger.info("Downloading PTM for %s: %s → %s", full_key, value, local_dir)
+            download_remote(value, local_dir)
+
+            if not os.path.exists(local_dir) or not os.listdir(local_dir):
+                raise RuntimeError(f"PTM download produced no files at {local_dir}")
+
+            # NGC/HF downloads produce a directory. Find the actual model file inside.
+            # Search for common model file extensions.
+            local_path = local_dir
+            if os.path.isdir(local_dir):
+                # Same extensions as TAO Core's search_for_ptm()
+                model_extensions = ('.pth', '.pth.tar', '.pt', '.ckpt', '.hdf5', '.tlt',
+                                    '.safetensors', '.bin')
+                for root, dirs, files in os.walk(local_dir):
+                    for f in files:
+                        if any(f.endswith(ext) for ext in model_extensions):
+                            local_path = os.path.join(root, f)
+                            logger.info("Found model file: %s", local_path)
+                            break
+                    if local_path != local_dir:
+                        break
+
+            specs[key] = local_path
+            logger.info("Rewrote spec %s → %s", full_key, local_path)
+
+
 def _s3_to_lustre(remote_path: str, mount_path: str) -> str:
     """Map an S3 URI to a deterministic Lustre path.
 
@@ -142,9 +306,12 @@ def download_file(remote_path: str, local_path: str):
 def download_folder(remote_path: str, local_path: str):
     """Download an entire folder from S3 to local."""
     fs, _ = fsspec.core.url_to_fs(remote_path)
-    root = remote_path.split("://", 1)[1]
+    root = remote_path.split("://", 1)[1].rstrip("/")
     proto = remote_path.split("://")[0]
-    files = fs.glob(f"{root}/**")
+    # Use fs.find() instead of fs.glob() — find is fully recursive
+    # and works correctly with the old s3fs version in TAO containers.
+    files = fs.find(root)
+    count = 0
     for f in files:
         if fs.isdir(f):
             continue
@@ -152,7 +319,8 @@ def download_folder(remote_path: str, local_path: str):
         local_file = os.path.join(local_path, rel)
         remote_file = f"{proto}://{f}"
         download_file(remote_file, local_file)
-    logger.info("Downloaded folder: %s (%d files)", remote_path, len(files))
+        count += 1
+    logger.info("Downloaded folder: %s (%d files)", remote_path, count)
 
 
 def parse_references(annotation_path: str, fmt: str = "json",
@@ -315,12 +483,27 @@ def run(specs: dict, job_id: str, command: str, inputs: dict,
     # Phase 1: Download inputs and rewrite spec paths
     annotation_cache = {}  # cache parsed annotations for selective download
 
-    for spec_key, input_cfg in inputs.items():
+    # Normalize inputs: accept dict ({"key": {...}}), list (["key"]), or mixed
+    if isinstance(inputs, list):
+        input_keys = {k: {} for k in inputs}
+    elif isinstance(inputs, dict):
+        input_keys = inputs
+    else:
+        input_keys = {}
+
+    for spec_key, input_cfg in input_keys.items():
         remote_path = _get_nested(specs, spec_key)
         if not remote_path or not _is_remote(remote_path):
             continue
 
-        input_type = input_cfg.get("type", "file")
+        # Auto-detect file vs folder from the actual remote path
+        try:
+            fs, _ = fsspec.core.url_to_fs(remote_path)
+            remote_key = remote_path.split("://", 1)[1]
+            input_type = "folder" if fs.isdir(remote_key) else "file"
+        except Exception:
+            # Fallback: infer from path pattern
+            input_type = "folder" if remote_path.endswith("/") else "file"
 
         # Determine local destination: Lustre (persistent) or container disk (ephemeral)
         if mount_path:
@@ -391,9 +574,17 @@ def run(specs: dict, job_id: str, command: str, inputs: dict,
                 download_folder(remote_path, local_base)
             _set_nested(specs, spec_key, local_base)
 
+    # Normalize outputs: accept dict or list
+    if isinstance(outputs, list):
+        output_keys = {k: {} for k in outputs}
+    elif isinstance(outputs, dict):
+        output_keys = outputs
+    else:
+        output_keys = {}
+
     # Rewrite output paths to local (or Lustre for persistence across jobs)
     output_remote_map = {}
-    for spec_key, output_cfg in outputs.items():
+    for spec_key, output_cfg in output_keys.items():
         remote_path = _get_nested(specs, spec_key)
         if remote_path and _is_remote(remote_path):
             if mount_path:
@@ -409,6 +600,12 @@ def run(specs: dict, job_id: str, command: str, inputs: dict,
             os.makedirs(local_path, exist_ok=True)
             _set_nested(specs, spec_key, local_path)
             output_remote_map[local_path] = ""
+
+    # Phase 1.5: Download NGC/HuggingFace models referenced in spec values.
+    # Scan all spec values for ngc:// or hf_model:// URIs and download them
+    # to local paths inside the container. This mirrors TAO Core's
+    # download_files_from_spec() behavior.
+    _download_ptm_from_specs(specs, results_dir)
 
     # Phase 2: Write config file
     config_path = os.path.join(results_dir, f"spec.{config_format}")
@@ -472,12 +669,27 @@ def run_args(args_dict: dict, job_id: str, command: str, inputs: dict,
     # Phase 1: Download inputs and rewrite arg values to local paths
     annotation_cache = {}
 
-    for arg_name, input_cfg in inputs.items():
+    # Normalize inputs
+    if isinstance(inputs, list):
+        input_keys = {k: {} for k in inputs}
+    elif isinstance(inputs, dict):
+        input_keys = inputs
+    else:
+        input_keys = {}
+
+    for arg_name, input_cfg in input_keys.items():
         remote_path = args_dict.get(arg_name)
         if not remote_path or not _is_remote(remote_path):
             continue
 
-        input_type = input_cfg.get("type", "file")
+        # Auto-detect file vs folder from the actual remote path
+        try:
+            fs, _ = fsspec.core.url_to_fs(remote_path)
+            remote_key = remote_path.split("://", 1)[1]
+            input_type = "folder" if fs.isdir(remote_key) else "file"
+        except Exception:
+            # Fallback: infer from path pattern
+            input_type = "folder" if remote_path.endswith("/") else "file"
 
         # Lustre mode
         if mount_path:
@@ -543,12 +755,20 @@ def run_args(args_dict: dict, job_id: str, command: str, inputs: dict,
                 download_folder(remote_path, local_base)
             args_dict[arg_name] = local_base
 
+    # Normalize outputs
+    if isinstance(outputs, list):
+        output_keys_args = {k: {} for k in outputs}
+    elif isinstance(outputs, dict):
+        output_keys_args = outputs
+    else:
+        output_keys_args = {}
+
     # Rewrite output paths to local
     output_remote_map = {}
-    for arg_name, output_cfg in outputs.items():
+    for arg_name, output_cfg in output_keys_args.items():
         remote_path = args_dict.get(arg_name)
         if remote_path and _is_remote(remote_path):
-            output_type = output_cfg.get("type", "folder")
+            output_type = output_cfg.get("type", "folder") if isinstance(output_cfg, dict) else "folder"
             if mount_path:
                 local_path = _s3_to_lustre(remote_path, mount_path)
             else:

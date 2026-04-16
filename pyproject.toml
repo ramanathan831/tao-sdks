@@ -5,17 +5,22 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "tao-sdk"
 version = "0.1.0"
-description = "TAO Execution SDK — agentic fine-tuning interface over TAO Core"
+description = "TAO Execution SDK — agentic fine-tuning interface for GPU training"
 requires-python = ">=3.10"
 dependencies = [
-    "nvidia-tao-core>=6.26.3",
     "PyYAML>=6.0",
 ]
 
 [project.optional-dependencies]
+lepton = ["tao-sdk-lepton>=0.1.0"]
+brev = ["tao-sdk-brev>=0.1.0"]
 dev = [
     "pytest>=7.0",
+    "tao-sdk-lepton>=0.1.0",
 ]
 
 [tool.setuptools.packages.find]
 include = ["tao_sdk*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tao_sdk/tests"]

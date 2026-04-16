@@ -90,7 +90,7 @@ class TestDownloadFolder:
     @patch("tao_sdk.script_runner.fsspec")
     def test_downloads_all_files(self, mock_fsspec, mock_download):
         mock_fs = MagicMock()
-        mock_fs.glob.return_value = [
+        mock_fs.find.return_value = [
             "bucket/path/a.json",
             "bucket/path/sub/b.parquet",
         ]
@@ -227,6 +227,16 @@ class TestSelectiveWithAnnotation:
         )
 
 
+def _mock_fsspec_url_to_fs(file_paths=None):
+    """Create a mock fsspec filesystem that knows which paths are files vs dirs."""
+    file_paths = file_paths or set()
+    mock_fs = MagicMock()
+    mock_fs.isdir.side_effect = lambda path: path not in file_paths and not any(
+        path.endswith(ext) for ext in ('.json', '.csv', '.pth', '.parquet', '.txt', '.yaml', '.toml')
+    )
+    return mock_fs, ""
+
+
 class TestMountMode:
 
     @patch("os.makedirs")
@@ -242,8 +252,8 @@ class TestMountMode:
                 "annotation_path": "s3://bucket/data/ann.json",
             },
         }
-        inputs = {"dataset.annotation_path": {"type": "file"}}
-        outputs = {}
+        inputs = ["dataset.annotation_path"]
+        outputs = []
 
         with patch("os.path.exists", return_value=True):
             run(
@@ -270,7 +280,7 @@ class TestMountMode:
                 "annotation_path": "s3://mybucket/eval/ann.json",
             },
         }
-        inputs = {"dataset.annotation_path": {"type": "file"}}
+        inputs = ["dataset.annotation_path"]
         outputs = {}
 
         with patch("os.path.exists", return_value=False):
@@ -405,7 +415,7 @@ class TestMountMode:
                 "weights_dir": "s3://bucket/models/v1/",
             },
         }
-        inputs = {"model.weights_dir": {"type": "folder"}}
+        inputs = ["model.weights_dir"]
         outputs = {}
 
         def fake_exists(path):
@@ -441,7 +451,7 @@ class TestMountMode:
                 "annotation_path": "s3://bucket/data/ann.json",
             },
         }
-        inputs = {"dataset.annotation_path": {"type": "file"}}
+        inputs = ["dataset.annotation_path"]
         outputs = {}
 
         with patch("os.path.exists", return_value=False):

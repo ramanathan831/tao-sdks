@@ -9,6 +9,9 @@ from unittest.mock import MagicMock, patch
 def _unset_backend():
     """Ensure BACKEND is not set — prevents MongoDB imports."""
     os.environ.pop("BACKEND", None)
+    # Clear handler registry cache between tests
+    from tao_sdk.handlers.registry import clear_cache
+    clear_cache()
 
 
 @pytest.fixture
@@ -42,4 +45,11 @@ def mock_lepton_handler():
     handler.delete.return_value = True
     handler.create_job.return_value = MagicMock()
     handler.create_image_pull_secret.return_value = "tao-image-pull-secret"
+    handler.get_mount_objects.return_value = (None, None)
+    handler.get_volumes.return_value = []
+    handler.resolve_resource_shape.return_value = (None, None)
+    handler.resolve_cpu_shape.return_value = (None, None)
+    handler.cancel_job.return_value = True
+    handler.get_storage_permissions.return_value = []
+    handler.from_credentials = classmethod(lambda cls, creds: handler)
     return handler

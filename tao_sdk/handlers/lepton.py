@@ -599,6 +599,200 @@ class LeptonHandler:
         return available
 
     # ------------------------------------------------------------------
+    # Protocol methods (platform abstraction)
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def from_credentials(cls, creds: dict) -> "LeptonHandler":
+        """Construct a LeptonHandler from a credentials dict."""
+        workspace_id = creds.get("LEPTON_WORKSPACE_ID", "")
+        auth_token = creds.get("LEPTON_AUTH_TOKEN", "")
+        if not workspace_id or not auth_token:
+            from tao_sdk.models import CredentialError
+            missing = []
+            if not workspace_id:
+                missing.append("LEPTON_WORKSPACE_ID")
+            if not auth_token:
+                missing.append("LEPTON_AUTH_TOKEN")
+            raise CredentialError(
+                f"Missing required Lepton credentials: {', '.join(missing)}\n"
+                "Set these as environment variables or in secrets.json."
+            )
+        return cls(workspace_id=workspace_id, auth_token=auth_token, creds=creds)
+
+    def get_volumes(self, node_group_id: str | None = None) -> list[dict]:
+        """Query available NFS/Lustre volumes. Delegates to get_node_group_volumes."""
+        return self.get_node_group_volumes(node_group_id)
+
+    def resolve_resource_shape(
+        self, num_gpus: int, preferred_node_group: str | None = None,
+    ) -> tuple[str | None, str | None]:
+        """Match a GPU count to an available Lepton resource shape."""
+        try:
+            instances = self.get_available_instances()
+        except Exception:
+            logger.warning("Failed to query available instances — submitting without resource_shape")
+            return None, preferred_node_group
+
+        if not instances:
+            logger.warning("No available instances returned — submitting without resource_shape")
+            return None, preferred_node_group
+
+        # Find matching shapes
+        matches = []
+        for platform_id, info in instances.items():
+            if info.get("gpu_count") == num_gpus:
+                matches.append(info)
+
+        if not matches:
+            # Try to find the closest match with >= requested GPUs
+            for platform_id, info in instances.items():
+                count = info.get("gpu_count", 0)
+                if count and count >= num_gpus:
+                    matches.append(info)
+            if matches:
+                matches.sort(key=lambda x: x.get("gpu_count", 0))
+
+        if not matches:
+            logger.warning(
+                "No instance with %d GPUs found — submitting without resource_shape. "
+                "Available GPU counts: %s",
+                num_gpus,
+                sorted(set(i.get("gpu_count", 0) for i in instances.values())),
+            )
+            return None, preferred_node_group
+
+        # Prefer the preferred_node_group if specified
+        if preferred_node_group:
+            for m in matches:
+                if m.get("cluster") == preferred_node_group:
+                    logger.info("Resolved resource_shape=%s on node_group=%s for %d GPUs",
+                                m["gpu_type"], m["cluster"], num_gpus)
+                    return m["gpu_type"], m["cluster"]
+
+        best = matches[0]
+        logger.info("Resolved resource_shape=%s on node_group=%s for %d GPUs",
+                     best["gpu_type"], best["cluster"], num_gpus)
+        return best["gpu_type"], best["cluster"]
+
+    def resolve_cpu_shape(
+        self,
+        preferred_node_group: str | None = None,
+        preference: list[str] | None = None,
+    ) -> tuple[str | None, str | None]:
+        """Find an appropriate CPU resource shape from available shapes."""
+        try:
+            ngs = self.api_client.nodegroup.list_all()
+            if not ngs:
+                return None, preferred_node_group
+            ng_id = preferred_node_group or ngs[0].metadata.id_
+            shapes = self.get_shapes_for_node_group(ng_id)
+        except Exception:
+            logger.warning("Failed to query shapes for CPU resolution")
+            return None, preferred_node_group
+
+        cpu_shapes = {}
+        for s in shapes:
+            if isinstance(s, dict):
+                name = s.get("metadata", {}).get("id", "")
+                if name.startswith("cpu."):
+                    cpu_shapes[name] = s
+
+        for preferred in (preference or []):
+            if preferred in cpu_shapes:
+                logger.info("Resolved CPU shape: %s on node_group=%s", preferred, ng_id)
+                return preferred, ng_id
+
+        if cpu_shapes:
+            first = next(iter(cpu_shapes))
+            logger.info("Resolved CPU shape: %s on node_group=%s (first available)", first, ng_id)
+            return first, ng_id
+
+        logger.warning("No CPU shapes available on node_group=%s", ng_id)
+        return None, preferred_node_group
+
+    def get_mount_objects(
+        self, volumes: list[dict] | None = None,
+        path_prefix: str = "/",
+    ) -> tuple[str | None, list | None]:
+        """Build Lepton Mount objects for attaching storage to jobs.
+
+        Auto-detects volumes if not provided. Prefers lustre > filestore.
+
+        Returns (mount_path, mounts_list) or (None, None) if no volumes.
+        """
+        from leptonai.api.v1.types.deployment import Mount
+
+        if volumes is None:
+            try:
+                volumes = self.get_node_group_volumes()
+            except Exception as e:
+                logger.warning("Failed to detect volumes: %s", e)
+                return None, None
+
+        if not volumes:
+            return None, None
+
+        # Prefer lustre > filestore > first available
+        volume = None
+        for v in volumes:
+            if "lustre" in v["name"].lower():
+                volume = v
+                break
+        if not volume:
+            for v in volumes:
+                if "filestore" in v["name"].lower():
+                    volume = v
+                    break
+        if not volume:
+            volume = volumes[0]
+
+        # Resolve path_prefix from storage permissions if not provided
+        resolved_prefix = path_prefix
+        if resolved_prefix == "/":
+            try:
+                ngs = self.api_client.nodegroup.list_all()
+                ng_id = ngs[0].metadata.id_ if ngs else None
+                if ng_id:
+                    perms = self.get_storage_permissions(volume["name"], ng_id)
+                    if perms and perms[0].get("path_prefix"):
+                        resolved_prefix = perms[0]["path_prefix"]
+            except Exception as e:
+                logger.warning("Failed to get storage permissions, using '/': %s", e)
+
+        mount_path = f"/mnt/{volume['name']}"
+        mount = Mount.model_validate({
+            "from": f"node-nfs:{volume['name']}",
+            "path": resolved_prefix,
+            "mount_path": mount_path,
+        })
+        logger.info(
+            "Auto-detected volume '%s' (path=%s) → mount at %s",
+            volume["name"], resolved_prefix, mount_path,
+        )
+        return mount_path, [mount]
+
+    def cancel_job(self, job_id: str) -> bool:
+        """Cancel a running job on Lepton.
+
+        Handles Lepton's random suffix naming: fetches the actual job name
+        from the Lepton API before deleting.
+        """
+        lepton_job = self.get_lepton_job(self.get_job_name(job_id))
+        if lepton_job:
+            actual_id = lepton_job.status.job_name
+            try:
+                self.api_client.job.delete(actual_id)
+                logger.info("Job %s canceled (lepton id: %s)", job_id, actual_id)
+                return True
+            except Exception as e:
+                logger.error("Failed to cancel job %s: %s", job_id, e)
+                return False
+        else:
+            logger.warning("cancel_job: Lepton job %s not found", job_id)
+            return False
+
+    # ------------------------------------------------------------------
     # Utilities
     # ------------------------------------------------------------------
 

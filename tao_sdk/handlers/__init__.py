@@ -14,7 +14,7 @@
 
 """Execution handlers for TAO SDK."""
 
-from tao_sdk.handlers.base import ExecutionHandler
-from tao_sdk.handlers.lepton import LeptonHandler
+from tao_sdk.handlers.base import BaseHandler, ExecutionHandler
+from tao_sdk.handlers.registry import get_handler_class
 
-__all__ = ["ExecutionHandler", "LeptonHandler"]
+__all__ = ["BaseHandler", "ExecutionHandler", "get_handler_class"]

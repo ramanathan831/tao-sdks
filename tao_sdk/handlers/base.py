@@ -14,7 +14,7 @@
 
 """Base execution handler protocol for TAO SDK.
 
-Defines the interface that all execution handlers (Lepton, Slurm, Docker,
+Defines the interface that all execution handlers (Lepton, Brev, Docker,
 Kubernetes) must implement. The SDK interacts with handlers exclusively
 through this interface.
 """
@@ -28,7 +28,7 @@ from typing import Protocol, runtime_checkable
 class ExecutionHandler(Protocol):
     """Protocol for execution handlers.
 
-    Each handler manages job lifecycle on a specific backend (Lepton, Slurm,
+    Each handler manages job lifecycle on a specific backend (Lepton, Brev,
     Docker, Kubernetes). The SDK calls these methods without knowing which
     backend is in use.
     """
@@ -100,3 +100,102 @@ class ExecutionHandler(Protocol):
     def get_available_instances(self, **kwargs) -> dict:
         """List available compute resources on the backend."""
         ...
+
+    def resolve_resource_shape(
+        self, num_gpus: int, preferred_node_group: str | None = None,
+    ) -> tuple[str | None, str | None]:
+        """Match a GPU count to an available resource shape.
+
+        Returns:
+            Tuple of (resource_shape, node_group). Either may be None.
+        """
+        ...
+
+    def resolve_cpu_shape(
+        self,
+        preferred_node_group: str | None = None,
+        preference: list[str] | None = None,
+    ) -> tuple[str | None, str | None]:
+        """Find an appropriate CPU resource shape.
+
+        Returns:
+            Tuple of (resource_shape, node_group).
+        """
+        ...
+
+    def get_volumes(self, node_group_id: str | None = None) -> list[dict]:
+        """Query available storage volumes (NFS, Lustre, etc.).
+
+        Returns list of dicts with name, from_path, type.
+        """
+        ...
+
+    def get_mount_objects(
+        self, volumes: list[dict] | None = None,
+        path_prefix: str = "/",
+    ) -> tuple[str | None, list | None]:
+        """Build mount objects for attaching storage to jobs.
+
+        Returns (mount_path, mounts_list). (None, None) if unsupported.
+        """
+        ...
+
+    def cancel_job(self, job_id: str) -> bool:
+        """Cancel a running job. Handles backend-specific cancellation logic."""
+        ...
+
+    @classmethod
+    def from_credentials(cls, creds: dict) -> "ExecutionHandler":
+        """Construct a handler from a credentials dict."""
+        ...
+
+
+class BaseHandler:
+    """Base class with default implementations for optional handler methods.
+
+    Handlers can inherit from this to get sensible defaults for methods
+    that not all platforms support (e.g., Brev has no shared storage).
+    """
+
+    def resolve_resource_shape(
+        self, num_gpus: int, preferred_node_group: str | None = None,
+    ) -> tuple[str | None, str | None]:
+        """Default: no resource shape resolution."""
+        return None, preferred_node_group
+
+    def resolve_cpu_shape(
+        self,
+        preferred_node_group: str | None = None,
+        preference: list[str] | None = None,
+    ) -> tuple[str | None, str | None]:
+        """Default: no CPU shape resolution."""
+        return None, preferred_node_group
+
+    def get_volumes(self, node_group_id: str | None = None) -> list[dict]:
+        """Default: no shared storage."""
+        return []
+
+    def get_mount_objects(
+        self, volumes: list[dict] | None = None,
+        path_prefix: str = "/",
+    ) -> tuple[str | None, list | None]:
+        """Default: no mount support."""
+        return None, None
+
+    def cancel_job(self, job_id: str) -> bool:
+        """Default: delegate to delete_job."""
+        return self.delete_job(job_id)
+
+    def get_failure_analysis(self, job_id: str) -> dict | None:
+        """Default: no failure analysis."""
+        return None
+
+    def get_job_replicas(self, job_id: str) -> list[dict]:
+        """Default: no replica info."""
+        return []
+
+    def get_storage_permissions(
+        self, volume_name: str, node_group_id: str,
+    ) -> list[dict]:
+        """Default: no storage permissions."""
+        return []
