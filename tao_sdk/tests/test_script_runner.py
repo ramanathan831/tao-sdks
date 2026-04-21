@@ -11,9 +11,13 @@ from tao_sdk.script_runner import (
     _get_nested,
     _set_nested,
     _s3_to_lustre,
+    _is_archive,
+    _strip_archive_suffix,
     download_file,
     download_folder,
     download_selective,
+    extract_archive,
+    extract_archives_in_dir,
     upload_results,
     run,
 )
@@ -183,6 +187,63 @@ class TestUploadResults:
 
         # Only output.json should be uploaded
         assert mock_fsspec.open.call_count == 1
+
+
+class TestArchiveExtraction:
+
+    def _make_tar(self, path, payload_dirname="videos"):
+        """Create a tar.gz with a top-level `<payload_dirname>/` dir and one file."""
+        import tarfile
+        import io
+        tar_bytes = io.BytesIO()
+        with tarfile.open(fileobj=tar_bytes, mode="w:gz") as tar:
+            data = b"hello"
+            info = tarfile.TarInfo(name=f"{payload_dirname}/a.txt")
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+        path.write_bytes(tar_bytes.getvalue())
+
+    def test_is_archive(self):
+        assert _is_archive("x.tar.gz")
+        assert _is_archive("x.tar")
+        assert _is_archive("x.tgz")
+        assert not _is_archive("x.mp4")
+        assert not _is_archive("folder/")
+
+    def test_strip_archive_suffix(self):
+        assert _strip_archive_suffix("/a/b/videos.tar.gz") == "/a/b/videos"
+        assert _strip_archive_suffix("/a/videos.tar") == "/a/videos"
+        assert _strip_archive_suffix("/a/videos.tgz") == "/a/videos"
+        assert _strip_archive_suffix("/a/videos.mp4") == "/a/videos.mp4"
+
+    def test_extract_archive_creates_contents_and_marker(self, tmp_path):
+        tar_path = tmp_path / "videos.tar.gz"
+        self._make_tar(tar_path)
+
+        extract_archive(str(tar_path), str(tmp_path))
+
+        assert (tmp_path / "videos" / "a.txt").read_bytes() == b"hello"
+        assert (tmp_path / "videos.tar.gz.extracted").exists()
+
+    def test_extract_archive_is_idempotent(self, tmp_path):
+        tar_path = tmp_path / "videos.tar.gz"
+        self._make_tar(tar_path)
+        extract_archive(str(tar_path), str(tmp_path))
+
+        # Remove extracted content; marker present should cause skip
+        import shutil
+        shutil.rmtree(tmp_path / "videos")
+        extract_archive(str(tar_path), str(tmp_path))
+        assert not (tmp_path / "videos").exists()
+
+    def test_extract_archives_in_dir_walks(self, tmp_path):
+        sub = tmp_path / "data"
+        sub.mkdir()
+        self._make_tar(sub / "videos.tar.gz", payload_dirname="videos")
+        (sub / "readme.txt").write_text("no archive here")
+
+        extract_archives_in_dir(str(sub))
+        assert (sub / "videos" / "a.txt").exists()
 
 
 class TestRewriteSpecPaths:
@@ -468,6 +529,74 @@ class TestMountMode:
         dest = mock_dl.call_args[0][1]
         assert dest.startswith("/results/test-local/inputs/")
         assert "lustre" not in dest
+
+
+class TestArchiveInRun:
+    """End-to-end: run() downloads a .tar.gz file input, extracts it, and
+    rewrites the spec to the extracted directory (TAO Core convention)."""
+
+    def _make_tar(self, path, payload_dirname="videos"):
+        import tarfile
+        import io
+        tar_bytes = io.BytesIO()
+        with tarfile.open(fileobj=tar_bytes, mode="w:gz") as tar:
+            data = b"hello"
+            info = tarfile.TarInfo(name=f"{payload_dirname}/a.txt")
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+        path.write_bytes(tar_bytes.getvalue())
+
+    def test_file_tar_gz_extracted_and_spec_rewritten(self, tmp_path):
+        """File input ending in .tar.gz: extract into parent, rewrite spec to
+        the path with .tar.gz stripped."""
+        from pathlib import Path
+
+        # download_file: write a real tar.gz to the local destination
+        def fake_download_file(remote, local):
+            os.makedirs(os.path.dirname(local), exist_ok=True)
+            self._make_tar(Path(local))
+
+        def fake_url_to_fs(url):
+            fs = MagicMock()
+            fs.isdir.return_value = False
+            return fs, ""
+
+        # os.makedirs should create real dirs under tmp_path; skip /results/
+        real_makedirs = os.makedirs
+
+        def safe_makedirs(path, *args, **kwargs):
+            if str(path).startswith("/results"):
+                return
+            return real_makedirs(path, *args, **kwargs)
+
+        specs = {"custom": {"train_dataset": {"media_path": "s3://bucket/data/videos.tar.gz"}}}
+        inputs = {"custom.train_dataset.media_path": {"type": "file"}}
+
+        real_open = open
+
+        def safe_open(path, *args, **kwargs):
+            if isinstance(path, str) and path.startswith("/results"):
+                return mock_open()(path, *args, **kwargs)
+            return real_open(path, *args, **kwargs)
+
+        with patch("tao_sdk.script_runner.download_file", side_effect=fake_download_file), \
+             patch("tao_sdk.script_runner.fsspec.core.url_to_fs", side_effect=fake_url_to_fs), \
+             patch("tao_sdk.script_runner.subprocess") as mock_sub, \
+             patch("tao_sdk.script_runner.os.makedirs", side_effect=safe_makedirs), \
+             patch("builtins.open", side_effect=safe_open):
+            mock_sub.run.return_value = MagicMock(returncode=0)
+            run(
+                specs=specs, job_id="test-archive",
+                command="true",
+                inputs=inputs, outputs={},
+                config_format="json",
+                mount_path=str(tmp_path / "lustre"),
+            )
+
+        # Spec rewritten to the extracted directory (TAO Core convention)
+        expected = str(tmp_path / "lustre" / "bucket" / "data" / "videos")
+        assert specs["custom"]["train_dataset"]["media_path"] == expected
+        assert (tmp_path / "lustre" / "bucket" / "data" / "videos" / "a.txt").read_bytes() == b"hello"
 
 
 class TestS3ToLustreMapping:
