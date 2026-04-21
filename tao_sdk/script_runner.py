@@ -303,6 +303,56 @@ def download_file(remote_path: str, local_path: str):
     logger.info("Downloaded: %s → %s", remote_path, local_path)
 
 
+_ARCHIVE_SUFFIXES = (".tar.gz", ".tgz", ".tar")
+
+
+def _is_archive(path: str) -> bool:
+    return any(str(path).endswith(suffix) for suffix in _ARCHIVE_SUFFIXES)
+
+
+def _strip_archive_suffix(path: str) -> str:
+    for suffix in _ARCHIVE_SUFFIXES:
+        if path.endswith(suffix):
+            return path[: -len(suffix)]
+    return path
+
+
+def extract_archive(tar_path: str, dest_dir: str):
+    """Extract a tar/tar.gz archive into dest_dir.
+
+    Idempotent via a sibling `<tar_path>.extracted` marker. Uses the tarfile
+    "data" filter on Python 3.12+ to prevent path-traversal.
+
+    Mirrors TAO Core's _extract_images / download_from_user_storage semantics:
+    the caller is responsible for pointing the spec at the extracted directory
+    (typically `<tar_path>` with the archive suffix stripped), which assumes
+    the archive has a top-level directory matching the filename.
+    """
+    import tarfile
+    marker = tar_path + ".extracted"
+    if os.path.exists(marker):
+        logger.info("Archive already extracted: %s", tar_path)
+        return
+    os.makedirs(dest_dir, exist_ok=True)
+    logger.info("Extracting %s → %s", tar_path, dest_dir)
+    with tarfile.open(tar_path) as tar:
+        try:
+            tar.extractall(dest_dir, filter="data")
+        except TypeError:
+            tar.extractall(dest_dir)
+    with open(marker, "w") as f:
+        f.write("ok")
+    logger.info("Extraction complete: %s", tar_path)
+
+
+def extract_archives_in_dir(directory: str):
+    """Walk a directory and extract any tar/tar.gz files in place."""
+    for root, _, files in os.walk(directory):
+        for f in files:
+            if _is_archive(f):
+                extract_archive(os.path.join(root, f), root)
+
+
 def download_folder(remote_path: str, local_path: str):
     """Download an entire folder from S3 to local."""
     fs, _ = fsspec.core.url_to_fs(remote_path)
@@ -510,17 +560,17 @@ def run(specs: dict, job_id: str, command: str, inputs: dict,
             lustre_path = _s3_to_lustre(remote_path, mount_path)
             if input_type == "file":
                 # For files, lustre_path is the exact file location
-                if os.path.exists(lustre_path):
+                if not os.path.exists(lustre_path):
+                    # Miss: download from S3 to Lustre (persists for future jobs)
+                    logger.info("Lustre miss, downloading: %s → %s", remote_path, lustre_path)
+                    download_file(remote_path, lustre_path)
+                else:
                     logger.info("Lustre hit: %s", lustre_path)
-                    _set_nested(specs, spec_key, lustre_path)
-                    if lustre_path.endswith(".json"):
-                        with open(lustre_path) as f:
-                            annotation_cache[spec_key] = json.load(f)
-                    continue
-                # Miss: download from S3 to Lustre (persists for future jobs)
-                logger.info("Lustre miss, downloading: %s → %s", remote_path, lustre_path)
-                download_file(remote_path, lustre_path)
-                _set_nested(specs, spec_key, lustre_path)
+                final_path = lustre_path
+                if _is_archive(lustre_path):
+                    extract_archive(lustre_path, os.path.dirname(lustre_path))
+                    final_path = _strip_archive_suffix(lustre_path)
+                _set_nested(specs, spec_key, final_path)
                 if lustre_path.endswith(".json"):
                     with open(lustre_path) as f:
                         annotation_cache[spec_key] = json.load(f)
@@ -545,10 +595,12 @@ def run(specs: dict, job_id: str, command: str, inputs: dict,
                 else:
                     if os.path.exists(lustre_path) and os.listdir(lustre_path):
                         logger.info("Lustre hit (folder): %s", lustre_path)
+                        extract_archives_in_dir(lustre_path)
                         _set_nested(specs, spec_key, lustre_path)
                         continue
                     logger.info("Lustre miss (folder), downloading: %s → %s", remote_path, lustre_path)
                     download_folder(remote_path, lustre_path)
+                extract_archives_in_dir(lustre_path)
                 _set_nested(specs, spec_key, lustre_path)
                 continue
 
@@ -559,7 +611,11 @@ def run(specs: dict, job_id: str, command: str, inputs: dict,
             fname = os.path.basename(remote_path.rstrip("/"))
             local_file = os.path.join(local_base, fname)
             download_file(remote_path, local_file)
-            _set_nested(specs, spec_key, local_file)
+            final_path = local_file
+            if _is_archive(local_file):
+                extract_archive(local_file, os.path.dirname(local_file))
+                final_path = _strip_archive_suffix(local_file)
+            _set_nested(specs, spec_key, final_path)
             if local_file.endswith(".json"):
                 with open(local_file) as f:
                     annotation_cache[spec_key] = json.load(f)
@@ -572,6 +628,7 @@ def run(specs: dict, job_id: str, command: str, inputs: dict,
                                    annotation_cache[ann_ref], video_key)
             else:
                 download_folder(remote_path, local_base)
+            extract_archives_in_dir(local_base)
             _set_nested(specs, spec_key, local_base)
 
     # Normalize outputs: accept dict or list
