@@ -106,6 +106,15 @@ class TestSkillBankPackages:
         assert config is not None
         assert "stages" in config or "prerequisites" in config
 
+    def test_automl_workflow_from_applications(self, skill_bank):
+        """AutoML is discoverable as a workflow skill."""
+        config = skill_bank.get_workflow_config("tao-automl")
+        assert config is not None
+        assert config["type"] == "workflow"
+        assert "run" in config["actions"]
+        skill = skill_bank.get_skill("workflow", "tao-automl")
+        assert "AutoMLRunner" in skill["_body"]
+
     def test_visual_changenet_json_defaults(self, skill_bank):
         """Visual ChangeNet defaults are now JSON (not YAML)."""
         specs = skill_bank.get_default_specs("visual-changenet", action="train")
@@ -133,6 +142,7 @@ class TestSkillBankCatalog:
         assert "cosmos-rl" in names
         assert "siglip-embed" in names
         assert "deft-vcn-aoi" in names
+        assert "tao-automl" in names
         assert "lepton" in names
 
     def test_catalog_entries_have_required_fields(self, skill_bank):
@@ -165,6 +175,7 @@ class TestSkillBankCatalog:
         assert "cosmos-rl" in by_layer["models"]
         assert "siglip-embed" in by_layer["data"]
         assert "deft-vcn-aoi" in by_layer["applications"]
+        assert "tao-automl" in by_layer["applications"]
         assert "lepton" in by_layer["platform"]
 
     def test_catalog_paths_exist(self, skill_bank):
@@ -179,4 +190,3 @@ class TestSkillBankCatalog:
 # ---------------------------------------------------------------------------
 # Planner — skill-aware plan generation
 # ---------------------------------------------------------------------------
-

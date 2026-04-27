@@ -318,28 +318,63 @@ def _strip_archive_suffix(path: str) -> str:
 
 
 def extract_archive(tar_path: str, dest_dir: str):
-    """Extract a tar/tar.gz archive into dest_dir.
+    """Extract a tar/tar.gz archive into a folder named after the archive.
 
     Idempotent via a sibling `<tar_path>.extracted` marker. Uses the tarfile
-    "data" filter on Python 3.12+ to prevent path-traversal.
+    module directly so archives with root-level files and archives with a
+    matching top-level folder both land in the same output directory.
 
     Mirrors TAO Core's _extract_images / download_from_user_storage semantics:
     the caller is responsible for pointing the spec at the extracted directory
-    (typically `<tar_path>` with the archive suffix stripped), which assumes
-    the archive has a top-level directory matching the filename.
+    (`<tar_path>` with the archive suffix stripped). For example,
+    `images.tar.gz` is extracted into `images/`.
     """
     import tarfile
     marker = tar_path + ".extracted"
-    if os.path.exists(marker):
+    output_dir = os.path.join(dest_dir, os.path.basename(_strip_archive_suffix(tar_path)))
+
+    if os.path.exists(marker) and os.path.isdir(output_dir) and os.listdir(output_dir):
         logger.info("Archive already extracted: %s", tar_path)
         return
-    os.makedirs(dest_dir, exist_ok=True)
-    logger.info("Extracting %s → %s", tar_path, dest_dir)
+    if os.path.exists(marker):
+        logger.info("Archive marker is stale, re-extracting: %s", tar_path)
+        os.remove(marker)
+
+    os.makedirs(output_dir, exist_ok=True)
+    logger.info("Extracting %s → %s", tar_path, output_dir)
     with tarfile.open(tar_path) as tar:
-        try:
-            tar.extractall(dest_dir, filter="data")
-        except TypeError:
-            tar.extractall(dest_dir)
+        members = tar.getmembers()
+        archive_root = os.path.basename(output_dir)
+        names = [m.name.strip("/") for m in members if m.name.strip("/")]
+        first_parts = {name.split("/", 1)[0] for name in names}
+        strip_root = first_parts == {archive_root}
+
+        for member in members:
+            raw_name = member.name.strip("/")
+            if not raw_name:
+                continue
+            rel_name = raw_name.split("/", 1)[1] if strip_root and "/" in raw_name else raw_name
+            if not rel_name:
+                continue
+            rel_path = os.path.normpath(rel_name)
+            if rel_path.startswith("..") or os.path.isabs(rel_path):
+                raise ValueError(f"Unsafe archive member path: {member.name}")
+
+            target = os.path.join(output_dir, rel_path)
+            if member.isdir():
+                os.makedirs(target, exist_ok=True)
+                continue
+            if not member.isfile():
+                logger.warning("Skipping unsupported archive member: %s", member.name)
+                continue
+
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            src = tar.extractfile(member)
+            if src is None:
+                continue
+            with src, open(target, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+
     with open(marker, "w") as f:
         f.write("ok")
     logger.info("Extraction complete: %s", tar_path)

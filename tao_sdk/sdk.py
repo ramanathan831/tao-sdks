@@ -17,6 +17,8 @@
 import json
 import logging
 import os
+import posixpath
+import re
 import uuid
 
 from tao_sdk.handlers.registry import get_handler_class
@@ -25,6 +27,14 @@ from tao_sdk.models import Checkpoint, CredentialError, Job, JobStatus
 from tao_sdk.monitor import JobMonitor
 
 logger = logging.getLogger(__name__)
+
+_DEFAULT_CHECKPOINT_EXTENSIONS = (
+    ".tlt",
+    ".hdf5",
+    ".pth",
+    ".ckpt",
+    ".safetensors",
+)
 
 # Credential keys recognized by the SDK.
 # Platform-specific required keys are validated lazily when a handler is
@@ -86,6 +96,80 @@ def load_job_config(config_file: str) -> dict:
         raise FileNotFoundError(f"Job config file not found: {config_file}")
     except json.JSONDecodeError as e:
         raise ValueError(f"Invalid JSON in job config file {config_file}: {e}")
+
+
+def _split_remote_path(remote_path: str) -> tuple[str, str]:
+    """Return (scheme, path-with-bucket) for a cloud URI."""
+    if "://" in remote_path:
+        scheme, path = remote_path.split("://", 1)
+    else:
+        scheme, path = "s3", remote_path
+    return scheme, path.rstrip("/")
+
+
+def _checkpoint_extensions_for_network(network_arch: str) -> tuple[str, ...]:
+    """Return checkpoint extensions used for model-result inference."""
+    return _DEFAULT_CHECKPOINT_EXTENSIONS
+
+
+def _checkpoint_epoch(path: str) -> int | None:
+    """Best-effort epoch extraction, compatible with common TAO filenames."""
+    stem = posixpath.splitext(posixpath.basename(path))[0]
+    if "latest" in stem.lower():
+        return None
+    patterns = (
+        r"(?:^|[_-])epoch[_=-]?(\d+)(?:[_-]|$)",
+        r"(?:^|[_-])(\d+)(?:_step_\d+)?$",
+        r"(?:^|[_-])(\d+)$",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, stem)
+        if match:
+            return int(match.group(1))
+    return None
+
+
+def _select_checkpoint_file(
+    files: list[str],
+    network_arch: str = "",
+    checkpoint_choose_method: str = "best_model",
+) -> str:
+    """Choose a checkpoint from listed result files.
+
+    This mirrors TAO Core's parent-model inference shape: filter result files
+    by checkpoint extension, prefer epoch-numbered checkpoints, and fall back to
+    explicit latest/best artifacts when that is all the job uploaded.
+    """
+    extensions = _checkpoint_extensions_for_network(network_arch)
+    candidates = [
+        path for path in files
+        if "lightning_logs" not in path
+        and posixpath.splitext(path)[1] in extensions
+    ]
+    if not candidates:
+        return ""
+
+    ranked: list[tuple[int, str]] = []
+    for path in candidates:
+        epoch = _checkpoint_epoch(path)
+        if epoch is not None:
+            ranked.append((epoch, path))
+    if ranked:
+        return sorted(ranked, key=lambda item: (item[0], item[1]))[-1][1]
+
+    lower_method = checkpoint_choose_method.lower()
+    name_preferences = (
+        ("best", "latest") if "best" in lower_method else ("latest", "best")
+    )
+    for token in name_preferences:
+        matches = [
+            path for path in candidates
+            if token in posixpath.basename(path).lower()
+        ]
+        if matches:
+            return sorted(matches)[-1]
+
+    return sorted(candidates)[-1]
 
 
 _AUTO_DISCOVER_FILENAME = "secrets.json"
@@ -198,7 +282,12 @@ class TaoExecutionSDK:
         # Handlers are constructed lazily via _get_handler()
         self._handlers: dict[str, object] = {}
 
-        db_path = state_file.replace(".json", ".db") if state_file.endswith(".json") else state_file + ".db"
+        if state_file.endswith(".json"):
+            db_path = state_file.replace(".json", ".db")
+        elif state_file.endswith(".db"):
+            db_path = state_file
+        else:
+            db_path = state_file + ".db"
         self._store = JobStore(db_path=db_path)
         self._monitor = JobMonitor(
             poll_interval=poll_interval,
@@ -279,7 +368,8 @@ class TaoExecutionSDK:
                    docker_env_vars: dict = None,
                    script_runner: dict = None,
                    job_id: str = None,
-                   plan_id: str = "", step_id: int = 0) -> Job:
+                   plan_id: str = "", step_id: int = 0,
+                   parent_job_id: str = "") -> Job:
         """Create and submit a TAO job.
 
         Args:
@@ -289,6 +379,8 @@ class TaoExecutionSDK:
             eval_dataset_uri: URI of the evaluation dataset.
             base_checkpoint: Pretrained checkpoint path/URI.
             action: TAO action ('train', 'eval', 'export', etc.).
+            parent_job_id: Optional upstream job ID used by spec_params such as
+                parent_model.
             specs: Training spec dict (from get_default_specs + overrides).
             backend_details: Dict with 'backend_type' and platform-specific params.
             hooks: Dict of callbacks: on_complete, on_error, on_epoch_milestone.
@@ -349,10 +441,18 @@ class TaoExecutionSDK:
             after_proto = results_dir.split("://", 1)[1]
             local_results_dir = "/" + after_proto.split("/", 1)[1] if "/" in after_proto else ""
 
+        self._ensure_parent_job_record(
+            parent_job_id=parent_job_id,
+            network_arch=network_arch,
+            workspace_id=workspace_id,
+            backend_type=backend_type,
+        )
+
         # Register job in the store
         self._store.create_job(
             job_id=job_id, network_arch=network_arch, action=action,
             workspace_id=workspace_id, backend_type=backend_type,
+            parent_job_id=parent_job_id or None,
             results_dir=results_dir, local_results_dir=local_results_dir,
             base_checkpoint=base_checkpoint,
             plan_id=plan_id, step_id=step_id,
@@ -431,6 +531,7 @@ class TaoExecutionSDK:
             workspace_id=workspace_id,
             backend_type=backend_type,
             backend_job_id=backend_job_id,
+            parent_job_id=parent_job_id,
             results_dir=results_dir,
             local_results_dir=local_results_dir,
             base_checkpoint=base_checkpoint,
@@ -441,7 +542,8 @@ class TaoExecutionSDK:
         self._store.create_job(
             job_id=job_id, network_arch=network_arch, action=action,
             workspace_id=workspace_id, backend_type=backend_type,
-            backend_job_id=backend_job_id, image=resolved_image,
+            backend_job_id=backend_job_id, parent_job_id=parent_job_id or None,
+            image=resolved_image,
             specs=final_specs, results_dir=results_dir,
             local_results_dir=local_results_dir, base_checkpoint=base_checkpoint,
             plan_id=plan_id, step_id=step_id,
@@ -593,6 +695,170 @@ class TaoExecutionSDK:
         """
         entry = self._store.get_job(job_id)
         return entry.get("results_dir", "") if entry else ""
+
+    def _results_dir_for_job(self, job_id: str) -> str:
+        entry = self._store.get_job(job_id)
+        if entry and entry.get("results_dir"):
+            return entry["results_dir"]
+        bucket = self._creds.get("S3_BUCKET_NAME", "")
+        return f"s3://{bucket}/results/{job_id}" if bucket else ""
+
+    def _ensure_parent_job_record(
+        self,
+        parent_job_id: str,
+        network_arch: str,
+        workspace_id: str,
+        backend_type: str,
+    ) -> None:
+        """Record an external parent job in this workflow store if needed.
+
+        Non-AutoML action workflow folders have their own SQLite state DB, so
+        a parent train job created by AutoML or by another workflow may not be
+        present locally. The store uses a foreign key for parent relationships;
+        this placeholder preserves that relationship without requiring the
+        full upstream workflow state.
+        """
+        if not parent_job_id or self._store.get_job(parent_job_id):
+            return
+
+        self._store.create_job(
+            job_id=parent_job_id,
+            network_arch=network_arch,
+            action="parent",
+            workspace_id=workspace_id,
+            backend_type=backend_type,
+            status="External",
+            results_dir=self._results_dir_for_job(parent_job_id),
+        )
+
+    def _list_remote_files_recursive(self, remote_path: str) -> list[str]:
+        """List remote files under a results directory as cloud URIs."""
+        if not remote_path:
+            return []
+
+        scheme, path = _split_remote_path(remote_path)
+        try:
+            fs = self._get_fs()
+            if hasattr(fs, "find"):
+                entries = fs.find(path)
+            else:
+                entries = fs.ls(path, detail=False)
+        except Exception as e:
+            logger.warning("recursive list failed for %s: %s", remote_path, e)
+            return []
+
+        if isinstance(entries, dict):
+            raw_paths = list(entries.keys())
+        else:
+            raw_paths = []
+            for entry in entries:
+                if isinstance(entry, dict):
+                    raw_paths.append(entry.get("name", ""))
+                else:
+                    raw_paths.append(str(entry))
+
+        uris = []
+        for raw_path in raw_paths:
+            if not raw_path:
+                continue
+            if "://" in raw_path:
+                uris.append(raw_path)
+            else:
+                uris.append(f"{scheme}://{raw_path.lstrip('/')}")
+        return uris
+
+    def get_model_results_path(
+        self,
+        job_id: str,
+        network_arch: str = "",
+        folder: bool = False,
+        checkpoint_choose_method: str = "best_model",
+    ) -> str:
+        """Infer the model file produced by a job from its results folder.
+
+        This is the SDK equivalent of TAO Core's
+        ``get_model_results_path()``/``search_for_checkpoint()`` flow: resolve
+        the job results directory, list the actual files in cloud storage,
+        filter for checkpoint artifacts, and return the selected model path.
+        If the cloud listing is unavailable, falls back to checkpoints recorded
+        in the local job store.
+        """
+        if not job_id:
+            return ""
+
+        entry = self._store.get_job(job_id)
+        network_arch = network_arch or (entry or {}).get("network_arch", "")
+        results_dir = self._results_dir_for_job(job_id)
+        files = self._list_remote_files_recursive(results_dir)
+        checkpoint = _select_checkpoint_file(
+            files,
+            network_arch=network_arch,
+            checkpoint_choose_method=checkpoint_choose_method,
+        )
+
+        if not checkpoint:
+            stored = self._store.get_latest_checkpoint(job_id)
+            checkpoint = stored["path"] if stored else ""
+
+        if checkpoint and folder:
+            return posixpath.dirname(checkpoint)
+        return checkpoint
+
+    def get_parent_model_results_path(
+        self,
+        job_id: str,
+        network_arch: str = "",
+        folder: bool = False,
+        checkpoint_choose_method: str = "best_model",
+    ) -> str:
+        """Infer a current job's parent model path from the parent result files."""
+        job = self._store.get_job(job_id)
+        parent_job_id = (job or {}).get("parent_job_id", "")
+        if not parent_job_id:
+            return ""
+        parent = self._store.get_job(parent_job_id) or {}
+        return self.get_model_results_path(
+            parent_job_id,
+            network_arch=network_arch or parent.get("network_arch", ""),
+            folder=folder,
+            checkpoint_choose_method=checkpoint_choose_method,
+        )
+
+    def resolve_spec_param(
+        self,
+        job_id: str,
+        inference_fn: str,
+        network_arch: str = "",
+        parent_job_id: str = "",
+    ) -> str | None:
+        """Resolve a microservices-style spec_params inference function.
+
+        ``parent_model`` is resolved by listing the parent job's results folder,
+        matching the old microservices behavior. Other functions fall back to
+        the local JobStore registry.
+        """
+        if inference_fn == "parent_model":
+            lookup_job_id = parent_job_id
+            if not lookup_job_id:
+                job = self._store.get_job(job_id)
+                lookup_job_id = (job or {}).get("parent_job_id", "")
+            return self.get_model_results_path(
+                lookup_job_id,
+                network_arch=network_arch,
+            ) or None
+
+        if inference_fn == "parent_model_folder":
+            lookup_job_id = parent_job_id
+            if not lookup_job_id:
+                job = self._store.get_job(job_id)
+                lookup_job_id = (job or {}).get("parent_job_id", "")
+            return self.get_model_results_path(
+                lookup_job_id,
+                network_arch=network_arch,
+                folder=True,
+            ) or None
+
+        return self._store.resolve_spec_param(job_id, inference_fn)
 
     def check_path(self, remote_path: str) -> bool:
         """Check if a path exists on cloud storage (S3).

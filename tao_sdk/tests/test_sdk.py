@@ -118,6 +118,14 @@ class TestSDKCredentials:
         assert handler.workspace_id == "test-workspace"
         sdk._monitor.stop()
 
+    def test_state_file_db_path_is_not_double_suffixed(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("LEPTON_WORKSPACE_ID", "ws")
+        monkeypatch.setenv("LEPTON_AUTH_TOKEN", "tok")
+        db_path = tmp_path / "state.db"
+        sdk = TaoExecutionSDK(state_file=str(db_path))
+        assert sdk._store._db_path == str(db_path)
+        sdk._monitor.stop()
+
 
 # ---------------------------------------------------------------------------
 # TaoExecutionSDK._get_handler
@@ -761,6 +769,69 @@ class TestJobMetadata:
 
     def test_get_job_results_dir_not_found(self, sdk_with_jobs):
         assert sdk_with_jobs.get_job_results_dir("nonexistent") == ""
+
+    def test_get_model_results_path_lists_nested_checkpoint(self, cloud_env, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        sdk = TaoExecutionSDK()
+        sdk._store.create_job(
+            job_id="train-001", network_arch="dino", action="train",
+            workspace_id="ws-1", backend_type="lepton",
+            results_dir="s3://test-bucket/results/train-001",
+        )
+        fake_fs = MagicMock()
+        fake_fs.find.return_value = [
+            "test-bucket/results/train-001/results_dir/train/events.out",
+            "test-bucket/results/train-001/results_dir/train/dino_model_latest.pth",
+        ]
+        sdk._get_fs = MagicMock(return_value=fake_fs)
+
+        assert sdk.get_model_results_path("train-001", network_arch="dino") == (
+            "s3://test-bucket/results/train-001/results_dir/train/dino_model_latest.pth"
+        )
+        fake_fs.find.assert_called_once_with("test-bucket/results/train-001")
+
+    def test_get_model_results_path_prefers_epoch_checkpoint(self, cloud_env, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        sdk = TaoExecutionSDK()
+        sdk._store.create_job(
+            job_id="train-001", network_arch="dino", action="train",
+            workspace_id="ws-1", backend_type="lepton",
+            results_dir="s3://test-bucket/results/train-001",
+        )
+        fake_fs = MagicMock()
+        fake_fs.find.return_value = [
+            "test-bucket/results/train-001/results_dir/train/dino_model_002.pth",
+            "test-bucket/results/train-001/results_dir/train/dino_model_latest.pth",
+            "test-bucket/results/train-001/results_dir/train/dino_model_010.pth",
+        ]
+        sdk._get_fs = MagicMock(return_value=fake_fs)
+
+        assert sdk.get_model_results_path("train-001", network_arch="dino") == (
+            "s3://test-bucket/results/train-001/results_dir/train/dino_model_010.pth"
+        )
+
+    def test_resolve_spec_param_parent_model_lists_parent_results(self, cloud_env, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        sdk = TaoExecutionSDK()
+        sdk._store.create_job(
+            job_id="train-001", network_arch="dino", action="train",
+            workspace_id="ws-1", backend_type="lepton",
+            results_dir="s3://test-bucket/results/train-001",
+        )
+        sdk._store.create_job(
+            job_id="eval-001", network_arch="dino", action="evaluate",
+            workspace_id="ws-1", backend_type="lepton",
+            parent_job_id="train-001",
+        )
+        fake_fs = MagicMock()
+        fake_fs.find.return_value = [
+            "test-bucket/results/train-001/results_dir/train/dino_model_latest.pth",
+        ]
+        sdk._get_fs = MagicMock(return_value=fake_fs)
+
+        assert sdk.resolve_spec_param("eval-001", "parent_model", network_arch="dino") == (
+            "s3://test-bucket/results/train-001/results_dir/train/dino_model_latest.pth"
+        )
 
     def test_list_jobs_all(self, sdk_with_jobs):
         jobs = sdk_with_jobs.list_jobs()
