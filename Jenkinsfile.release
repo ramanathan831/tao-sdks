@@ -1,0 +1,433 @@
+// =============================================================================
+// tao-sdk — Wheel-only release pipeline
+// =============================================================================
+// - Builds and publishes the root `tao-sdk` wheel (pure Python, py3-none-any)
+// - Patches `version = "..."` in all three pyproject.toml files in lockstep
+//   (root + platforms/brev + platforms/lepton) so platform wheels and runtime
+//   metadata stay consistent, even though only the root wheel is published.
+// - No Docker image build/push.
+// - SKIP_PROD_PROMOTE gates the final (non-RC) wheel publish.
+//
+// Notes:
+// - Build system is setuptools-via-pyproject.toml (no setup.py), so we use
+//   `python -m build --wheel` directly, NOT buildWheel().
+// - Build parameters (TAO_VERSION, RC, FORCE_REBUILD, SKIP_PROD_PROMOTE,
+//   RELEASE_APPROVER) are configured via the Jenkins job UI, not declaratively
+//   in this file.
+// - Each agent relies on Jenkins's automatic `checkout scm` (job SCM is
+//   configured to track the release branch and to recurse submodules).
+// - `tao-skills-external` submodule is checked out by Jenkins SCM but not
+//   needed for the wheel build itself.
+// =============================================================================
+
+@Library('tao-jenkins-shared-library') _
+import org.tao.TaoConfig
+import org.tao.PodTemplates
+
+// === CONFIGURATION ===
+TaoConfig.init([
+    projectName: 'tao-sdk',
+
+    ciAuthorName: 'TAO Release CI',
+    ciAuthorEmail: 'tao-ci-bot@nvidia.com',
+    podLabelPrefix: 'tao-sdk-release',
+
+    registries: [
+        GITLAB: [
+            url: 'https://gitlab-master.nvidia.com',
+            connection: 'git-lab-master'
+        ],
+        ARTIFACTORY: [
+            url: 'https://artifactory.nvidia.com/artifactory/',
+            pypiRepo: 'sw-tao-pypi-local'
+        ]
+    ],
+
+    credentials: [
+        GITLAB_TOKEN: 'gitlab-api-token',
+        ARTIFACTORY: 'tao-artifactory-tkn-christwang',  // must have delete/overwrite permission
+        JENKINS_API_TOKEN: 'jenkins-api-token',
+    ],
+
+    images: [
+        // Pure-Python build host. Matches requires-python>=3.10 in pyproject.toml;
+        // 3.12 is a safe modern default.
+        BUILD_X86: 'python:3.12-slim',
+    ],
+
+    kubernetes: [
+        cloud: 'sc-ipp-blossom-prod',
+        imagePullSecrets: ['svc-tlt-ci-ngcimagepullsecret', 'gitlab-tao-imagepullsecret']
+    ],
+
+    gitlab: [
+        projectId: '264231'  // nvidia-tao-toolkit/tao-sdk
+    ]
+])
+
+// === POD TEMPLATES ===
+PodTemplates.init([
+    imagePullSecrets: TaoConfig.kubernetes.imagePullSecrets,  // REQUIRED — NPE if omitted
+    containers: [
+        'checkout-container': [
+            image: 'alpine/git:latest',  // alpine + git preinstalled (needed by checkoutWithSafeDirectory)
+            command: ['cat'],
+            tty: true,
+            resources: [
+                requests: [cpu: '500m', memory: '512Mi'],
+                limits:   [cpu: '2',    memory: '2Gi']
+            ]
+        ],
+        'build-x86': [
+            image: TaoConfig.images.BUILD_X86,
+            command: ['cat'],
+            tty: true,
+            resources: [
+                requests: [cpu: '2', memory: '4Gi'],
+                limits:   [cpu: '8', memory: '16Gi']
+            ]
+        ],
+    ],
+    affinityPools: [
+        // CPU-only pool for both lightweight checkout and the wheel build pod.
+        'docker-only': [os: 'linux', arch: 'amd64'],
+    ]
+])
+
+// === STATE TRACKED ACROSS STAGES ===
+def TAO_VERSION_RESOLVED = ''
+def BUILD_TYPE = 'rc'
+def RC_VER = ''
+def FINAL_VER = ''
+def VER = ''
+def COMPONENT_NAME = 'nvidia-tao-sdk'   // hyphenated TAO convention (publishWheel converts to underscores for filename matching)
+
+pipeline {
+    agent none
+    options {
+        timestamps()
+        ansiColor('xterm')
+        timeout(time: 60, unit: 'MINUTES')
+        buildDiscarder(logRotator(numToKeepStr: '50'))
+    }
+
+    stages {
+
+        // ---------------------------------------------------------------------
+        // 1. Preliminary: checkout + skip-build detection
+        // ---------------------------------------------------------------------
+        stage('checkout_and_detect_skip_build') {
+            agent {
+                kubernetes {
+                    cloud TaoConfig.kubernetes.cloud
+                    yaml PodTemplates.generate(containers: ['checkout-container'], affinityPool: 'docker-only')
+                }
+            }
+            stages {
+                stage('init_versions') {
+                    steps {
+                        container('checkout-container') {
+                            script {
+                                TAO_VERSION_RESOLVED = normalizeVersion(params.TAO_VERSION)
+
+                                def parts = TAO_VERSION_RESOLVED.split('\\.')
+                                def majorMinor = "${parts[0]}.${parts[1]}"
+                                def patch = parts[-1]
+
+                                // PEP 440: 6.26.3rc92 (no dot before rc)
+                                RC_VER = "${majorMinor}.${patch}${BUILD_TYPE}${BUILD_NUMBER}"
+                                FINAL_VER = TAO_VERSION_RESOLVED
+                                VER = params.RC ? RC_VER : FINAL_VER
+
+                                env.TAO_VERSION = TAO_VERSION_RESOLVED
+                                env.RC_VER = RC_VER
+                                env.FINAL_VER = FINAL_VER
+                                env.VER = VER
+
+                                echo "=== Version plan ==="
+                                echo "TAO_VERSION:        ${TAO_VERSION_RESOLVED}"
+                                echo "RC build:           ${params.RC} (RC_VER=${RC_VER})"
+                                echo "FINAL_VER:          ${FINAL_VER}"
+                                echo "Active VER:         ${VER}"
+                                echo "SKIP_PROD_PROMOTE:  ${params.SKIP_PROD_PROMOTE}"
+                                echo "FORCE_REBUILD:      ${params.FORCE_REBUILD}"
+                            }
+                        }
+                    }
+                }
+
+                stage('checkout') {
+                    steps {
+                        container('checkout-container') {
+                            catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+                                withGitLabStatus('checkout') {
+                                    checkoutWithSafeDirectory()
+                                    sh 'git rev-parse --short HEAD'
+                                }
+                            }
+                        }
+                    }
+                }
+
+                stage('detect_skip_build') {
+                    steps {
+                        container('checkout-container') {
+                            catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
+                                withGitLabStatus('detect_skip_build') {
+                                    script {
+                                        def skipResult = detectSkipBuild.checkAndSetEnv(
+                                            taoVersion: TAO_VERSION_RESOLVED,
+                                            isRC: params.RC,
+                                            forceRebuild: params.FORCE_REBUILD,
+                                            skipProdPromote: params.SKIP_PROD_PROMOTE
+                                        )
+                                        if (skipResult.shouldSkip) {
+                                            echo "⏭ Skipping build — reusing #${skipResult.previousBuildNumber}"
+                                            env.SKIP_BUILD = 'true'
+                                        } else {
+                                            echo "✓ Proceeding with full build"
+                                            env.SKIP_BUILD = 'false'
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // 2. Build & publish the root tao-sdk wheel (CPU-only pod)
+        // ---------------------------------------------------------------------
+        stage('x86_build_and_publish_wheel') {
+            when { expression { env.SKIP_BUILD != 'true' } }
+            agent {
+                kubernetes {
+                    cloud TaoConfig.kubernetes.cloud
+                    yaml PodTemplates.generate(containers: ['build-x86'], affinityPool: 'docker-only')
+                }
+            }
+            stages {
+                stage('x86_checkout') {
+                    steps {
+                        catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+                            withGitLabStatus('x86_checkout') {
+                                // Run on default jnlp container (has git); workspace volume is
+                                // shared with build-x86, so the checkout is visible there too.
+                                checkoutWithSafeDirectory()
+                            }
+                        }
+                    }
+                }
+
+                stage('x86_setup') {
+                    steps {
+                        container('build-x86') {
+                            script {
+                                env.COMMAND_ENV_X86 = ''
+                                // python:3.12-slim ships without wget/gpg/curl. publishWheel() in
+                                // the shared library installs the JFrog `jf` CLI via apt, which
+                                // requires wget + gpg to register the JFrog repo's GPG key.
+                                sh '''
+                                    apt-get update
+                                    apt-get install -y --no-install-recommends \
+                                        wget gnupg ca-certificates curl
+                                    rm -rf /var/lib/apt/lists/*
+
+                                    python -m pip install --upgrade pip
+                                    pip install build
+                                    python --version
+                                    pip --version
+                                '''
+                            }
+                        }
+                    }
+                }
+
+                stage('x86_dependency_install') {
+                    steps {
+                        container('build-x86') {
+                            catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+                                withGitLabStatus('x86_dependency_install') {
+                                    // We don't use `pip install .[dev]` because the dev extra
+                                    // references `tao-sdk-lepton`, which only exists locally
+                                    // in platforms/lepton/ — pip can't resolve it from PyPI.
+                                    //
+                                    // Install order:
+                                    //   1. root (provides nvidia-tao-sdk for the platforms' deps)
+                                    //   2. platforms (resolve nvidia-tao-sdk against the editable install)
+                                    //   3. pytest (test runner)
+                                    sh '''
+                                        pip install -e .
+                                        pip install -e platforms/brev
+                                        pip install -e platforms/lepton
+                                        pip install pytest
+                                    '''
+                                }
+                            }
+                        }
+                    }
+                }
+
+                stage('x86_functional_tests') {
+                    when { expression { params.RC } }
+                    steps {
+                        container('build-x86') {
+                            catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE') {
+                                withGitLabStatus('x86_functional_tests') {
+                                    sh 'pytest tao_sdk/tests/ -v'
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // -------------------------------------------------------------
+                // RC wheel: only when params.RC is true
+                // -------------------------------------------------------------
+                stage('x86_rc_wheel_publish') {
+                    when { expression { params.RC } }
+                    steps {
+                        container('build-x86') {
+                            catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+                                withGitLabStatus('x86_rc_wheel_publish') {
+                                    script {
+                                        sh "rm -rf dist/*.whl || true"
+
+                                        // Patch all three pyproject.toml files in lockstep,
+                                        // then build only the root tao-sdk wheel.
+                                        sh """
+                                            sed -i 's/^version = \\".*\\"/version = \\"${RC_VER}\\"/' pyproject.toml
+                                            sed -i 's/^version = \\".*\\"/version = \\"${RC_VER}\\"/' platforms/brev/pyproject.toml
+                                            sed -i 's/^version = \\".*\\"/version = \\"${RC_VER}\\"/' platforms/lepton/pyproject.toml
+                                            grep '^version' pyproject.toml platforms/brev/pyproject.toml platforms/lepton/pyproject.toml
+                                            python -m build --wheel
+                                            ls -la dist/
+                                        """
+
+                                        def rcResult = publishWheel(
+                                            version: RC_VER,
+                                            componentName: COMPONENT_NAME,
+                                            releaseApprover: params.RELEASE_APPROVER,
+                                            overwrite: true
+                                        )
+                                        env.RC_WHEEL_INSTALL_LOC = rcResult.wheelInstallLocation
+                                        env.PYTHON_VERSION = sh(
+                                            script: "python -c 'import platform; print(platform.python_version())'",
+                                            returnStdout: true
+                                        ).trim()
+                                        echo "✓ RC wheel published: ${RC_VER}"
+                                        echo "  Install location: ${env.RC_WHEEL_INSTALL_LOC}"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // -------------------------------------------------------------
+                // Final wheel: only when SKIP_PROD_PROMOTE is false
+                // (publishes the non-RC version regardless of params.RC)
+                // -------------------------------------------------------------
+                stage('x86_final_wheel_publish') {
+                    when { expression { !params.SKIP_PROD_PROMOTE } }
+                    steps {
+                        container('build-x86') {
+                            catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+                                withGitLabStatus('x86_final_wheel_publish') {
+                                    script {
+                                        sh "rm -rf dist/*.whl || true"
+
+                                        // Re-patch all three pyproject.toml files to FINAL_VER, then rebuild.
+                                        sh """
+                                            sed -i 's/^version = \\".*\\"/version = \\"${FINAL_VER}\\"/' pyproject.toml
+                                            sed -i 's/^version = \\".*\\"/version = \\"${FINAL_VER}\\"/' platforms/brev/pyproject.toml
+                                            sed -i 's/^version = \\".*\\"/version = \\"${FINAL_VER}\\"/' platforms/lepton/pyproject.toml
+                                            grep '^version' pyproject.toml platforms/brev/pyproject.toml platforms/lepton/pyproject.toml
+                                            python -m build --wheel
+                                            ls -la dist/
+                                        """
+
+                                        def finalResult = publishWheel(
+                                            version: FINAL_VER,
+                                            componentName: COMPONENT_NAME,
+                                            releaseApprover: params.RELEASE_APPROVER,
+                                            overwrite: true
+                                        )
+                                        env.FINAL_WHEEL_INSTALL_LOC = finalResult.wheelInstallLocation
+                                        env.PYTHON_VERSION = env.PYTHON_VERSION ?: sh(
+                                            script: "python -c 'import platform; print(platform.python_version())'",
+                                            returnStdout: true
+                                        ).trim()
+                                        echo "✓ Final wheel published: ${FINAL_VER}"
+                                        echo "  Install location: ${env.FINAL_WHEEL_INSTALL_LOC}"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // 3. Consolidate & archive metadata
+        // ---------------------------------------------------------------------
+        stage('consolidate_and_archive') {
+            when { expression { env.SKIP_BUILD != 'true' } }
+            agent {
+                kubernetes {
+                    cloud TaoConfig.kubernetes.cloud
+                    yaml PodTemplates.generate(containers: ['checkout-container'], affinityPool: 'docker-only')
+                }
+            }
+            stages {
+                stage('archive_checkout') {
+                    steps {
+                        container('checkout-container') {
+                            catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+                                withGitLabStatus('archive_checkout') {
+                                    checkoutWithSafeDirectory()
+                                }
+                            }
+                        }
+                    }
+                }
+
+                stage('archive_metadata') {
+                    steps {
+                        container('checkout-container') {
+                            catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
+                                withGitLabStatus('archive_metadata') {
+                                    script {
+                                        archiveReleaseMetadata(
+                                            taoVersion: TAO_VERSION_RESOLVED,
+                                            wheelVersion: VER,
+                                            isRC: params.RC,
+                                            forceRebuild: params.FORCE_REBUILD,
+                                            skipProdPromote: params.SKIP_PROD_PROMOTE,
+                                            componentName: COMPONENT_NAME,
+                                            wheelInstallLocation: env.RC_WHEEL_INSTALL_LOC ?: '',
+                                            finalWheelInstallLocation: env.FINAL_WHEEL_INSTALL_LOC ?: '',
+                                            pythonVersion: env.PYTHON_VERSION ?: 'unknown'
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            echo "✓ tao-sdk release pipeline completed successfully"
+        }
+        failure {
+            echo "✗ tao-sdk release pipeline failed"
+        }
+    }
+}

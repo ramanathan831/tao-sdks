@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Lepton (DGX Cloud) platform handler for TAO SDK"
 requires-python = ">=3.10"
 dependencies = [
-    "tao-sdk>=0.1.0",
+    "nvidia-tao-sdk>=0.1.0",
     "leptonai>=0.22",
     "requests>=2.28",
 ]
