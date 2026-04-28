@@ -3,7 +3,7 @@ requires = ["setuptools>=68.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "tao-sdk"
+name = "nvidia-tao-sdk"
 version = "0.1.0"
 description = "TAO Execution SDK — agentic fine-tuning interface for GPU training"
 requires-python = ">=3.10"
