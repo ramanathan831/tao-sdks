@@ -2,6 +2,7 @@
 
 import json
 import os
+from types import SimpleNamespace
 
 import pytest
 from unittest.mock import MagicMock, patch, PropertyMock
@@ -9,6 +10,7 @@ from unittest.mock import MagicMock, patch, PropertyMock
 from tao_sdk.models import CredentialError, Job, JobStatus
 from tao_sdk.sdk import TaoExecutionSDK, _load_credentials, load_job_config
 from tao_sdk.handlers.lepton import LeptonHandler
+from tao_sdk.handlers.docker import DockerHandler
 
 
 # ---------------------------------------------------------------------------
@@ -82,6 +84,131 @@ class TestLeptonHandler:
 
 
 # ---------------------------------------------------------------------------
+# DockerHandler tests
+# ---------------------------------------------------------------------------
+
+class TestDockerHandler:
+
+    class FakeNotFound(Exception):
+        pass
+
+    def _fake_docker(self):
+        device_request = MagicMock(side_effect=lambda **kwargs: {"device_request": kwargs})
+        return SimpleNamespace(
+            errors=SimpleNamespace(NotFound=self.FakeNotFound),
+            types=SimpleNamespace(DeviceRequest=device_request),
+        )
+
+    def _make_handler(self, client=None):
+        client = client or MagicMock()
+        client.ping.return_value = True
+        return DockerHandler(
+            creds={"NGC_KEY": "ngc-key"},
+            client=client,
+            docker_module=self._fake_docker(),
+            validate=False,
+        )
+
+    def test_create_job_runs_named_container_with_entrypoint(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("tao_sdk.handlers.docker.STATE_PATH", tmp_path / "docker_state.json")
+        client = MagicMock()
+        client.images.get.side_effect = self.FakeNotFound("missing")
+        client.containers.get.side_effect = self.FakeNotFound("missing")
+        container = MagicMock()
+        container.id = "abc123"
+        client.containers.run.return_value = container
+
+        handler = self._make_handler(client)
+        handler.create_job(
+            image="nvcr.io/nvidia/tao:latest",
+            network="dino",
+            action="train",
+            cloud_metadata={"aws": {}},
+            specs={},
+            job_id="j-1",
+            docker_env_vars={"HF_TOKEN": "tok"},
+            resource_shape="gpu.1",
+            dedicated_node_group=None,
+            num_nodes=1,
+            entrypoint={"command": "python train.py"},
+            mounts=["/host/data:/data:ro"],
+        )
+
+        client.login.assert_called_once()
+        client.images.pull.assert_called_once_with("nvcr.io/nvidia/tao", tag="latest")
+        run_kwargs = client.containers.run.call_args.kwargs
+        assert run_kwargs["name"] == "tao-job-j-1"
+        assert run_kwargs["command"] == ["/bin/bash", "-c", "python train.py"]
+        assert "BACKEND" not in run_kwargs["environment"]
+        assert "HOST_PLATFORM" not in run_kwargs["environment"]
+        assert "DOCKER_HOST" not in run_kwargs["environment"]
+        assert "DOCKER_NETWORK" not in run_kwargs["environment"]
+        assert run_kwargs["environment"]["HF_TOKEN"] == "tok"
+        assert run_kwargs["environment"]["CLOUD_METADATA"] == '{"aws":{}}'
+        assert run_kwargs["volumes"] == {"/host/data": {"bind": "/data", "mode": "ro"}}
+        assert run_kwargs["labels"]["tao-sdk-backend"] == "local-docker"
+        assert run_kwargs["labels"]["tao-sdk-job-id"] == "j-1"
+        assert run_kwargs["device_requests"][0]["device_request"]["count"] == 1
+
+    def test_create_job_requires_entrypoint(self):
+        handler = self._make_handler()
+        with pytest.raises(ValueError, match="entrypoint with 'command' key is required"):
+            handler.create_job(
+                image="image", network="dino", action="train",
+                job_id="j-1", resource_shape="gpu.0",
+            )
+
+    def test_status_exited_zero_maps_to_complete(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("tao_sdk.handlers.docker.STATE_PATH", tmp_path / "docker_state.json")
+        client = MagicMock()
+        container = MagicMock()
+        container.status = "exited"
+        container.attrs = {"State": {"ExitCode": 0}}
+        client.containers.get.return_value = container
+
+        handler = self._make_handler(client)
+        assert handler.get_tao_job_status("j-1") is None
+        assert handler.normalize_status(None) == "Complete"
+        assert "exited successfully" in handler.get_job_message("j-1")
+
+    def test_status_nonzero_maps_to_error(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("tao_sdk.handlers.docker.STATE_PATH", tmp_path / "docker_state.json")
+        client = MagicMock()
+        container = MagicMock()
+        container.status = "dead"
+        container.attrs = {"State": {"ExitCode": 137}}
+        client.containers.get.return_value = container
+
+        handler = self._make_handler(client)
+        assert handler.get_tao_job_status("j-1") == "Error"
+        assert "137" in handler.get_job_message("j-1")
+
+    def test_get_job_logs_decodes_bytes(self):
+        client = MagicMock()
+        container = MagicMock()
+        container.logs.return_value = b"line1\nline2"
+        client.containers.get.return_value = container
+
+        handler = self._make_handler(client)
+        assert handler.get_job_logs("j-1", tail_lines=2) == "line1\nline2"
+        container.logs.assert_called_once_with(
+            stdout=True, stderr=True, timestamps=False, tail=2,
+        )
+
+    def test_cancel_stops_and_removes_container(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("tao_sdk.handlers.docker.STATE_PATH", tmp_path / "docker_state.json")
+        client = MagicMock()
+        container = MagicMock()
+        container.status = "running"
+        client.containers.get.return_value = container
+
+        handler = self._make_handler(client)
+        assert handler.cancel_job("j-1") is True
+        container.stop.assert_called_once_with(timeout=10)
+        container.remove.assert_called_once_with(force=True)
+
+
+# ---------------------------------------------------------------------------
 # TaoExecutionSDK credential validation
 # ---------------------------------------------------------------------------
 
@@ -148,9 +275,17 @@ class TestGetHandler:
 
     def test_unknown_backend_raises(self, lepton_env):
         sdk = TaoExecutionSDK(state_file=lepton_env)
-        with pytest.raises(NotImplementedError, match="slurm"):
-            sdk._get_handler("slurm")
+        with pytest.raises(NotImplementedError, match="definitely-unknown-backend"):
+            sdk._get_handler("definitely-unknown-backend")
         sdk._monitor.stop()
+
+    def test_docker_aliases_resolve_to_handler(self):
+        from tao_sdk.handlers.registry import clear_cache, get_handler_class
+
+        clear_cache()
+        assert get_handler_class("docker") is DockerHandler
+        clear_cache()
+        assert get_handler_class("local-docker") is DockerHandler
 
 
 # get_default_specs removed — planner reads from skill defaults JSON files

@@ -544,6 +544,7 @@ def _get_handler(self, backend_type):
 
 - **`sdk.py`** -- `TaoExecutionSDK`: credential loading, job creation, status/log/replica queries, cancel, resource shape resolution (GPU and CPU), dataset injection into specs, spec_params resolution, cloud metadata construction
 - **`handlers/lepton.py`** -- `LeptonHandler`: full Lepton API integration (jobs, logs, replicas, failure analysis, secrets, volumes, storage permissions, resource discovery)
+- **`handlers/docker.py`** -- `DockerHandler`: local Docker execution with image pull/login, named container lifecycle, GPU device requests/NVIDIA runtime handling, direct logs/status/cancel, and SDK-local state messages
 - **`planner.py`** -- `Planner` + `SkillBank`: skill loading (directory + flat file), config.json parsing, default spec resolution (action-specific + generic + config defaults), key_defaults, shorthand keys, prerequisite resolution, credential checking, single-step plan generation, multi-step workflow plan generation (action/script/skill stages), parallel step support, args template resolution with partial resolver, plan rendering and updating
 - **`agent_runner.py`** -- `execute_plan()` + `execute_step()`: unified execution for all step types, script_runner entrypoint building (heredoc inlining), volume auto-detection, credential injection, template placeholder resolution with validation, SIGINT cancellation handler
 - **`script_runner.py`** -- Container I/O runner: config mode (TOML/YAML/JSON), args mode (CLI), S3 download/upload via fsspec, selective download from annotations, Lustre/NFS cache with hit/miss handling, upload exclude patterns
@@ -555,7 +556,7 @@ def _get_handler(self, backend_type):
 
 - **Model skills**: `cosmos-rl` (train + evaluate with script runner, data_sources, spec_params, defaults), `clip` (defaults), `cosmos-predict-2-5` (args-mode video generation), `qwen-caption` (args-mode captioning), `physics-checker` (config + scripts), `nim-embedding` (config)
 - **Workflow skills**: `deft-cosmos-rl` (10-stage iteration pipeline with script/action/skill stages, parallel video generation), `normal-train` (single-step training)
-- **Platform skills**: `lepton` (full documentation: credentials, resource shapes, storage, monitoring, failure modes)
+- **Platform skills**: `lepton`, `local-docker` (documentation: credentials, resource defaults, storage, monitoring, failure modes)
 - **SDK skills**: `tao-execution-sdk` (complete API reference with examples)
 - **Scripts**: `analyze_gaps.py`, `split_data.py`, `merge_annotations.py`, `prep_physics_input.py`
 
@@ -590,9 +591,7 @@ def _get_handler(self, backend_type):
 
 ### Near-term
 
-5. **Docker handler** -- For local development and testing. Would use `docker run` with bind mounts instead of S3 I/O. Simplest new handler to implement.
-
-6. **Error recovery and retry** -- The agent can retry failed steps manually, but there is no automatic retry logic. For the DEFT pipeline, partial failures in parallel steps (e.g., 2/8 video gen jobs fail) should be retryable without re-running successful splits.
+5. **Error recovery and retry** -- The agent can retry failed steps manually, but there is no automatic retry logic. For the DEFT pipeline, partial failures in parallel steps (e.g., 2/8 video gen jobs fail) should be retryable without re-running successful splits.
 
 7. **Init stages for DEFT** -- The workflow config has `stages.init` (zero-shot eval, optional SFT training, SFT eval) but `_build_workflow_steps()` only reads `stages.iteration`. Need to support init stages for bootstrapping before the iterative loop.
 

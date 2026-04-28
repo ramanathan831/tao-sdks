@@ -14,8 +14,10 @@ dependencies = [
 [project.optional-dependencies]
 lepton = ["tao-sdk-lepton>=0.1.0"]
 brev = ["tao-sdk-brev>=0.1.0"]
+docker = ["docker>=7.0"]
 dev = [
     "pytest>=7.0",
+    "docker>=7.0",
     "tao-sdk-lepton>=0.1.0",
 ]
 

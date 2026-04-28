@@ -50,6 +50,9 @@ def get_handler_class(backend_type: str) -> type:
     _FALLBACK_IMPORTS = {
         "lepton": ("tao_sdk.handlers.lepton", "LeptonHandler"),
         "brev": ("tao_sdk_brev.handler", "BrevHandler"),
+        "slurm": ("tao_sdk.handlers.slurm", "SlurmHandler"),
+        "docker": ("tao_sdk.handlers.docker", "DockerHandler"),
+        "local-docker": ("tao_sdk.handlers.docker", "DockerHandler"),
     }
     if backend_type in _FALLBACK_IMPORTS:
         module_path, class_name = _FALLBACK_IMPORTS[backend_type]

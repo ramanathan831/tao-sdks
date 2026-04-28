@@ -47,6 +47,11 @@ OPTIONAL_CRED_KEYS = (
     "S3_ENDPOINT_URL",
     "S3_BUCKET_NAME",
     "CLOUD_REGION",
+    "DOCKER_HOST",
+    "DOCKER_NETWORK",
+    "DOCKER_USERNAME",
+    "DOCKER_PULL_POLICY",
+    "DOCKER_AUTO_REMOVE",
 )
 # Legacy: keep ALL_CRED_KEYS for backward compat with _load_credentials
 ALL_CRED_KEYS = (

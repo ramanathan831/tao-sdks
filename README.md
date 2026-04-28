@@ -182,7 +182,9 @@ New models are added by creating a YAML skill in the marketplace's `skill-bank/m
 ## Supported Platforms
 
 - **Lepton** (DGX Cloud) — fully implemented
-- Kubernetes, SLURM, Docker — planned
+- **SLURM** — in-repo handler for SSH/sbatch/Pyxis execution
+- **Local Docker** — in-repo handler for single-node Docker execution
+- Kubernetes — planned
 
 ## Project Structure
 
