@@ -1,207 +1,147 @@
-# TAO SDK
+# TAO Execution SDK
 
-Agentic fine-tuning SDK for [NVIDIA TAO Toolkit](https://developer.nvidia.com/tao-toolkit). Express training intent in natural language, get a structured execution plan, and run it on cloud GPUs — all through a conversational interface powered by Claude Code.
+Optional Python layer on top of the [TAO skill bank](https://gitlab-master.nvidia.com/nvidia-tao-toolkit/tao-skills-external). The skill bank works with just docker; install this SDK **only** if you need one of:
 
-## What is TAONext?
+- Job handles with persistent state (SQLite)
+- Background polling + status normalization
+- S3 I/O auto-wrapping (`script_runner` inputs/outputs)
+- Multi-node distributed training
+- DGX Cloud Lepton access (Lepton is API-first — SDK is the only path)
+- Failure analysis (OOM classification, node events) on Lepton
 
-TAONext is the next-generation architecture for TAO Toolkit that separates **planning** from **execution**. Instead of manually configuring spec files and launching jobs, you describe what you want and the system handles the rest:
+If you're running locally on your own GPU, or on Brev via `brev exec docker run`, you don't need this SDK. The skill bank plugin is sufficient.
 
-```
-User: "Fine-tune CLIP on my holoscan dataset with 8 GPUs"
-  → Agent parses intent
-  → Planner generates a validated execution plan
-  → User reviews and confirms
-  → SDK submits the job to DGX Cloud
-  → Monitor tracks progress and reports back
-```
+## What's in this repo
 
-## Architecture
+| Module | Role |
+|---|---|
+| `tao_sdk.brev_sdk.BrevSDK` | Wraps `brev exec docker run` with Job handles + state + S3 I/O |
+| `tao_sdk.lepton_sdk.LeptonSDK` | Lepton job submission via the official `leptonai` SDK |
+| `tao_sdk.job_store.JobStore` | SQLite persistent state for jobs across process restarts |
+| `tao_sdk.monitor.JobMonitor` | Background daemon thread for status polling |
+| `tao_sdk.io_wrapper`, `tao_sdk.script_runner` | Build shell harness for S3 input download + output upload |
+| `tao_sdk.models` | Data classes: `Job`, `JobStatus`, `Checkpoint`, `CredentialError` |
+| `tao_sdk.handlers/` | Platform handler interface + Lepton implementation |
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│                     Claude Code Agent                       │
-│            (CLAUDE.md / SKILL.md instructions)              │
-└──────────────┬──────────────────────────┬───────────────────┘
-               │                          │
-        ┌──────▼──────┐          ┌────────▼────────┐
-        │   Planner   │◄────────►│   Skill Bank    │
-        │             │          │  (marketplace)  │
-        │ - parse     │          │                 │
-        │ - generate  │          │ - workflow/     │
-        │ - validate  │          │ - model/        │
-        │ - render    │          │ - platform/     │
-        └──────┬──────┘          │ - container/    │
-               │                 │ - sdk/          │
-               │ plan.json       └─────────────────┘
-               │
-        ┌──────▼──────┐
-        │  SDK Core   │
-        │             │
-        │ - specs     │
-        │ - images    │
-        │ - creds     │
-        │ - create_job│
-        └──────┬──────┘
-               │
-        ┌──────▼──────┐         ┌─────────────────┐
-        │  Backend    │────────►│  DGX Cloud /    │
-        │  Handler    │         │  Lepton         │
-        │  (Lepton)   │◄────────│  (GPU compute)  │
-        └──────┬──────┘         └─────────────────┘
-               │
-        ┌──────▼──────┐
-        │  Monitor    │──► tao_session_state.json
-        │  (daemon)   │
-        └─────────────┘
-```
+No skill-bank content lives in this repo. The skill bank is a separate artifact — this SDK only consumes its metadata at runtime.
 
-### Components
-
-| Component | Module | Role |
-|-----------|--------|------|
-| **TaoExecutionSDK** | `tao_sdk.sdk` | Job creation, image resolution, credential management, backend routing |
-| **Planner** | `tao_sdk.planner` | Converts intent to validated execution plans. No LLM calls — fully deterministic |
-| **SkillBank** | `tao_sdk.planner` | Loads workflow, model, platform, and container skills from YAML |
-| **JobMonitor** | `tao_sdk.monitor` | Background daemon thread for job polling and state persistence |
-| **Agent Runner** | `tao_sdk.agent_runner` | CLI entrypoint for executing approved plans from JSON |
-| **Models** | `tao_sdk.models` | Data classes: `Job`, `JobStatus`, `Checkpoint`, `CredentialError` |
-
-### Skill Bank
-
-Skills are YAML definitions that teach the agent about models, platforms, and workflows. They live in the [TAO Skill Marketplace](https://gitlab-master.nvidia.com/nvidia-tao-toolkit/tao-skills/tao-skill-marketplace) (included as a git submodule):
-
-| Skill Type | Example | Purpose |
-|-----------|---------|---------|
-| **workflow** | `normal_train` | Defines the train → eval → export pipeline and prerequisites |
-| **model** | `clip` | Model-specific defaults, hardware guidance, error patterns |
-| **platform** | `lepton` | Backend credentials, failure modes, cloud storage protocol |
-| **container** | `tao_pytorch` | Maps to TAO Toolkit container images on nvcr.io |
-| **sdk** | `tao_execution_sdk` | SDK API surface, monitoring rules, spec shorthand mappings |
-
-## Setup
-
-### 1. Clone with submodules
+## Install
 
 ```bash
-git clone --recurse-submodules <repo-url> tao-sdk
+pip install tao-sdk
+
+# Platform extras (pick what you need):
+pip install 'tao-sdk[lepton]'   # Lepton job submission
+pip install 'tao-sdk[brev]'     # Brev handler (wraps brev CLI)
+```
+
+Development install:
+
+```bash
+git clone ssh://git@gitlab-master.nvidia.com:12051/nvidia-tao-toolkit/tao-sdk.git
 cd tao-sdk
+python -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev]"
 ```
 
-If already cloned:
-```bash
-git submodule update --init --recursive
-```
+## Credentials
 
-### 2. Install
+All via environment variables. Load from `.env` at session start:
 
-```bash
-python -m venv .venv
-source .venv/bin/activate
-pip install -e ".[dev]" --extra-index-url https://pypi.nvidia.com
-```
+| Platform | Required env vars |
+|---|---|
+| Lepton | `LEPTON_WORKSPACE_ID`, `LEPTON_AUTH_TOKEN` |
+| Brev | `BREV_API_TOKEN` (optional — manual `brev login` also works) |
+| S3 I/O | `S3_BUCKET_NAME`, `ACCESS_KEY`, `SECRET_KEY`, `S3_ENDPOINT_URL` (optional for non-AWS) |
+| Containers | `NGC_KEY`, `HF_TOKEN` (passed through into each `docker run`) |
 
-This installs `nvidia-tao-core` from NVIDIA's PyPI registry.
+Missing required vars raise `CredentialError` at SDK instantiation. The SDK **never** prompts for secrets — the caller is responsible for populating the environment.
 
-### 3. Configure credentials
-
-```bash
-cp secrets.json.example secrets.json
-# Edit secrets.json with your real values
-```
-
-Required:
-- `LEPTON_WORKSPACE_ID` — your Lepton workspace
-- `LEPTON_AUTH_TOKEN` — Lepton API token
-
-Optional (for cloud storage):
-- `NGC_KEY` — for pulling TAO container images
-- `ACCESS_KEY`, `SECRET_KEY`, `S3_BUCKET_NAME`, `CLOUD_REGION` — for S3-compatible storage
-
-### 4. Use with Claude Code
-
-The SDK is designed to be used through Claude Code with the TAO Claw Agent skill:
-
-```bash
-# Install the skill from the marketplace
-/plugin marketplace add ./tao-skill-marketplace
-/plugin install tao-claw-plugin@tao-skills
-```
-
-Then just talk:
-
-```
-> Fine-tune CLIP on aws://my-bucket/train-data
-> Use 8 GPUs and 5 epochs
-> How's training going?
-```
-
-## Usage (Programmatic)
-
-### Generate a plan
+## Usage
 
 ```python
-from tao_sdk import TaoExecutionSDK, Planner
+from tao_sdk.lepton_sdk import LeptonSDK    # or BrevSDK
+import os
 
-sdk = TaoExecutionSDK(creds_file="secrets.json")
-planner = Planner(sdk)
+sdk = LeptonSDK()
 
-plan = planner.generate_plan(
-    intent="Fine-tune CLIP on medical imaging data",
-    network_arch="clip",
-    action="train",
-    train_dataset_uri="aws://bucket/train",
-    eval_dataset_uri="aws://bucket/val",
-    platform="lepton",
-    spec_overrides={"num_epochs": 5, "num_gpus": 4},
+job = sdk.create_job(
+    image='nvcr.io/nvidia/tao/tao-toolkit:6.26.3-pyt',
+    command='visual_changenet train -e /tmp/spec.yaml',
+    gpu_count=8,
+    env_vars={'HF_TOKEN': os.environ['HF_TOKEN']},
+    inputs={'/tmp/spec.yaml': 's3://bucket/specs/train.yaml'},
+    outputs=['/results/'],
+    resource_shape='gpu.h100.8',
+    num_nodes=1,
 )
 
-print(planner.render_plan(plan))
+print(job.id, job.results_dir)
+
+# Poll
+import time
+while True:
+    s = sdk.get_job_status(job.id)
+    if s.status in ('Complete', 'Error', 'Canceled'):
+        break
+    time.sleep(30)
+
+if s.status == 'Error':
+    print(sdk.get_job_logs(job.id, tail=200))
+    analysis = sdk.get_failure_analysis(job.id)   # Lepton only
+    print(analysis)
 ```
 
-### Execute a plan
+For full API surface and patterns, see the skill bank's `platform/tao-sdk/SKILL.md`.
 
-```bash
-python -m tao_sdk.agent_runner plan.json secrets.json
+## Typical workflow (agent-driven)
+
+The SDK is designed to be used through an agent that reads the skill bank. The user doesn't write the Python above by hand — the agent constructs it from the skill + dataset intent:
+
+```
+User: "Fine-tune cosmos-rl on s3://bucket/datasets/my-data, 8 GPUs on Lepton"
+  → Agent reads models/cosmos-rl/SKILL.md + references/model_info.yaml
+  → Constructs spec TOML, assembles docker command
+  → Calls sdk.create_job(...) with inputs/outputs mapped
+  → Polls status, reports progress, surfaces failures
 ```
 
-### Monitor a job
+For the skill bank (the thing the agent reads), install the plugin:
 
-```python
-status = sdk.get_job_status(job_id)
-logs = sdk.get_job_logs(job_id)
+```shell
+/plugin marketplace add ssh://git@gitlab-master.nvidia.com:12051/nvidia-tao-toolkit/tao-skills-external.git
+/plugin install tao-skill-bank@tao-skills
 ```
 
-## Supported Models
+See the [skill bank README](https://gitlab-master.nvidia.com/nvidia-tao-toolkit/tao-skills-external/-/blob/main/README.md) for the full install flow.
 
-Models are added as skill YAML files. Currently available:
-
-- **CLIP** — Contrastive Language-Image Pre-training (SigLIP2 variant)
-
-New models are added by creating a YAML skill in the marketplace's `skill-bank/model/` directory.
-
-## Supported Platforms
-
-- **Lepton** (DGX Cloud) — fully implemented
-- Kubernetes, SLURM, Docker — planned
-
-## Project Structure
+## Project structure
 
 ```
 tao-sdk/
-├── pyproject.toml              # Package definition
-├── secrets.json.example        # Credential template
-├── CLAUDE.md                   # Agent instructions
+├── pyproject.toml
+├── CLAUDE.md                      # agent instructions (setup, never-do rules)
+├── .env.example                   # credential template
 ├── tao_sdk/
-│   ├── __init__.py             # Public API
-│   ├── sdk.py                  # Core SDK (job creation, backend routing)
-│   ├── planner.py              # Plan generation + skill bank
-│   ├── monitor.py              # Background job monitor
-│   ├── agent_runner.py         # CLI entrypoint
-│   ├── models.py               # Data models
-│   └── tests/                  # Unit tests
-└── tao-skill-marketplace/      # Git submodule (skill bank)
-    └── plugins/tao-claw-plugin/
-        └── skills/tao-claw/
-            ├── SKILL.md        # Agent skill definition
-            └── skill-bank/     # Workflow, model, platform, container YAMLs
+│   ├── __init__.py                # public API: Job, JobStatus, Checkpoint, CredentialError, JobStore
+│   ├── brev_sdk.py                # BrevSDK — wraps brev CLI
+│   ├── lepton_sdk.py              # LeptonSDK — uses official leptonai SDK
+│   ├── job_store.py               # SQLite persistence
+│   ├── monitor.py                 # background polling daemon
+│   ├── io_wrapper.py              # shell harness for S3 I/O
+│   ├── script_runner.py           # runs inside container, handles downloads/uploads
+│   ├── platform_sdk.py            # PlatformSDK Protocol
+│   ├── models.py                  # data classes
+│   └── handlers/                  # platform handler implementations
+│       ├── base.py                # ExecutionHandler + BaseHandler
+│       ├── lepton.py              # LeptonHandler
+│       └── registry.py            # handler discovery via entry points
+├── platforms/
+│   └── brev/                      # tao-sdk-brev companion package (separate wheel)
+└── launch_*.py                    # example launch scripts
 ```
+
+## Related repos
+
+- [**tao-skills-external**](https://gitlab-master.nvidia.com/nvidia-tao-toolkit/tao-skills-external) — the skill bank (primary artifact; plugin marketplace)
+- [**tao-skill-marketplace**](https://gitlab-master.nvidia.com/nvidia-tao-toolkit/tao-skills/tao-skill-marketplace) — team-wide Claude Code plugin marketplace

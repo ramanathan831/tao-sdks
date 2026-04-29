@@ -18,8 +18,8 @@ import logging
 import re
 import uuid
 
-from tao_sdk.handlers.base import BaseHandler
-from tao_sdk_brev.cli import BrevCLI, BrevCLIError
+from tao_sdk.platforms.base import BaseHandler
+from tao_sdk.platforms.brev.cli import BrevCLI, BrevCLIError
 
 logger = logging.getLogger(__name__)
 
@@ -77,8 +77,8 @@ class BrevHandler(BaseHandler):
         If ``instance_id`` is in kwargs, reuses that instance. Otherwise
         creates a new one based on resource_shape/gpu type.
 
-        The command to run comes from the entrypoint (built by agent_runner's
-        _build_script_runner_entrypoint). The handler doesn't care whether
+        The command to run comes from the entrypoint (built by the SDK in
+        ``BrevSDK.create_job``). The handler doesn't care whether
         it's a docker run, a python script, or any other command.
         """
         instance_id = kwargs.get("instance_id", "")

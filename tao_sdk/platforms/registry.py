@@ -1,8 +1,9 @@
-"""Handler registry for TAO SDK.
+"""Platform handler registry for TAO SDK.
 
-Discovers execution handlers via Python entry points (group: tao_sdk.handlers).
-Platform packages (e.g., tao-sdk-lepton) register their handler class as an
-entry point, and the SDK discovers them at runtime without hard imports.
+Discovers platform handlers via Python entry points (group:
+``tao_sdk.platforms``). The SDK discovers them at runtime without hard imports —
+each platform registers its handler class via the ``tao_sdk.platforms``
+entry-point group in ``pyproject.toml``.
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ _HANDLER_CACHE: dict[str, type] = {}
 def get_handler_class(backend_type: str) -> type:
     """Load a handler class by backend type name.
 
-    Searches Python entry points in the ``tao_sdk.handlers`` group.
+    Searches Python entry points in the ``tao_sdk.platforms`` group.
     Results are cached after first lookup.
 
     Args:
@@ -35,7 +36,7 @@ def get_handler_class(backend_type: str) -> type:
     # Try entry points
     try:
         from importlib.metadata import entry_points
-        eps = entry_points(group="tao_sdk.handlers")
+        eps = entry_points(group="tao_sdk.platforms")
         for ep in eps:
             if ep.name == backend_type:
                 cls = ep.load()
@@ -45,11 +46,11 @@ def get_handler_class(backend_type: str) -> type:
     except Exception as e:
         logger.debug("Entry point discovery failed for '%s': %s", backend_type, e)
 
-    # Fallback: try direct import for in-repo development
-    # (before the package is installed as a separate wheel)
+    # Fallback: direct import. Used when entry-point metadata is unavailable
+    # (e.g., running from a source checkout that hasn't been pip-installed).
     _FALLBACK_IMPORTS = {
-        "lepton": ("tao_sdk.handlers.lepton", "LeptonHandler"),
-        "brev": ("tao_sdk_brev.handler", "BrevHandler"),
+        "lepton": ("tao_sdk.platforms.lepton", "LeptonHandler"),
+        "brev": ("tao_sdk.platforms.brev", "BrevHandler"),
     }
     if backend_type in _FALLBACK_IMPORTS:
         module_path, class_name = _FALLBACK_IMPORTS[backend_type]
@@ -67,8 +68,8 @@ def get_handler_class(backend_type: str) -> type:
     available = list(_HANDLER_CACHE.keys())
     raise NotImplementedError(
         f"Backend '{backend_type}' not found. "
-        f"Install a handler package (e.g., pip install tao-sdk-{backend_type}) "
-        f"or check that the package registers a tao_sdk.handlers entry point. "
+        f"Install the handler extra (e.g., pip install 'nvidia-tao-sdk[{backend_type}]') "
+        f"or check that the package registers a tao_sdk.platforms entry point. "
         f"Currently available: {available or 'none'}"
     )
 
