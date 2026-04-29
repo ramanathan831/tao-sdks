@@ -10,7 +10,7 @@ def _unset_backend():
     """Ensure BACKEND is not set — prevents MongoDB imports."""
     os.environ.pop("BACKEND", None)
     # Clear handler registry cache between tests
-    from tao_sdk.handlers.registry import clear_cache
+    from tao_sdk.platforms.registry import clear_cache
     clear_cache()
 
 

@@ -4,20 +4,34 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nvidia-tao-sdk"
-version = "0.1.0"
-description = "TAO Execution SDK — agentic fine-tuning interface for GPU training"
+version = "0.2.0"
+description = "NVIDIA TAO Execution SDK — agentic fine-tuning interface for GPU training. Single wheel; platform support is pulled in via extras."
 requires-python = ">=3.10"
 dependencies = [
-    "PyYAML>=6.0",
+    "PyYAML>=6.0",   # versions.yaml resolver
 ]
 
 [project.optional-dependencies]
-lepton = ["tao-sdk-lepton>=0.1.0"]
-brev = ["tao-sdk-brev>=0.1.0"]
-dev = [
-    "pytest>=7.0",
-    "tao-sdk-lepton>=0.1.0",
+# Lepton handler ships in the wheel; the extra installs the optional Python
+# deps the handler needs at runtime (the official Lepton SDK + requests).
+lepton = [
+    "leptonai>=0.22",
+    "requests>=2.28",
 ]
+# Brev handler ships in the wheel and shells out to the brev CLI binary.
+# No extra Python deps; this extra exists for naming symmetry and future
+# optional Python deps (e.g., a Python-based health checker).
+brev = []
+# Convenience meta-extra.
+all = ["nvidia-tao-sdk[lepton,brev]"]
+dev = [
+    "nvidia-tao-sdk[all]",
+    "pytest>=7.0",
+]
+
+[project.entry-points."tao_sdk.platforms"]
+lepton = "tao_sdk.platforms.lepton:LeptonHandler"
+brev   = "tao_sdk.platforms.brev:BrevHandler"
 
 [tool.setuptools.packages.find]
 include = ["tao_sdk*"]

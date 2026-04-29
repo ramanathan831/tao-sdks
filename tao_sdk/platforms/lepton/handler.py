@@ -616,7 +616,7 @@ class LeptonHandler:
                 missing.append("LEPTON_AUTH_TOKEN")
             raise CredentialError(
                 f"Missing required Lepton credentials: {', '.join(missing)}\n"
-                "Set these as environment variables or in secrets.json."
+                "Set these as environment variables."
             )
         return cls(workspace_id=workspace_id, auth_token=auth_token, creds=creds)
 
