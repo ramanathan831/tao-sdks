@@ -225,6 +225,26 @@ class BrevSDK:
         entry = self._store.get_job(job_id)
         return entry.get("results_dir", "") if entry else ""
 
+    def get_job(self, job_id: str) -> dict | None:
+        """Read a job's record from the persistent store."""
+        return self._store.get_job(job_id)
+
+    def list_jobs(self, status: str | None = None) -> list[dict]:
+        """List all jobs in the persistent store, optionally filtered by status."""
+        return self._store.list_jobs(status=status)
+
+    def get_checkpoints(self, job_id: str) -> list[str]:
+        """List checkpoint files in the job's results dir, filtered by extension."""
+        results = self.get_job_results_dir(job_id)
+        if not results:
+            return []
+        try:
+            files = self.list_path(results)
+        except Exception:
+            return []
+        exts = (".pth", ".tlt", ".hdf5", ".pt", ".ckpt", ".engine", ".onnx", ".trt")
+        return [f for f in files if f.lower().endswith(exts)]
+
     # ------------------------------------------------------------------
     # Brev instance management
     # ------------------------------------------------------------------
