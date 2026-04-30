@@ -49,8 +49,14 @@ def get_handler_class(backend_type: str) -> type:
     # Fallback: direct import. Used when entry-point metadata is unavailable
     # (e.g., running from a source checkout that hasn't been pip-installed).
     _FALLBACK_IMPORTS = {
-        "lepton": ("tao_sdk.platforms.lepton", "LeptonHandler"),
-        "brev": ("tao_sdk.platforms.brev", "BrevHandler"),
+        "lepton":     ("tao_sdk.platforms.lepton", "LeptonHandler"),
+        "brev":       ("tao_sdk.platforms.brev", "BrevHandler"),
+        "docker":     ("tao_sdk.platforms.docker", "DockerHandler"),
+        "local-docker": ("tao_sdk.platforms.docker", "DockerHandler"),  # alias
+        "slurm":      ("tao_sdk.platforms.slurm", "SlurmHandler"),
+        "kubernetes": ("tao_sdk.platforms.kubernetes", "KubernetesHandler"),
+        "k8s":        ("tao_sdk.platforms.kubernetes", "KubernetesHandler"),  # alias
+        "local-k8s":  ("tao_sdk.platforms.kubernetes", "KubernetesHandler"),  # kind/minikube/Docker Desktop k8s
     }
     if backend_type in _FALLBACK_IMPORTS:
         module_path, class_name = _FALLBACK_IMPORTS[backend_type]

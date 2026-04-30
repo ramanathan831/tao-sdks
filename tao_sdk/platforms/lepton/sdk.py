@@ -101,6 +101,7 @@ class LeptonSDK:
         outputs: list | None = None,
         hooks: dict | None = None,
         # Lepton-specific:
+        resource_shape: str | None = None,
         dedicated_node_group: str | None = None,
         num_nodes: int = 1,
         mounts: list | None = None,
@@ -120,6 +121,11 @@ class LeptonSDK:
             outputs: Container paths to upload to S3 after the command
                 completes. List of container paths.
             hooks: Callbacks: on_complete, on_error, on_epoch_milestone.
+            resource_shape: Optional explicit Lepton resource-shape ID
+                (e.g., ``"gpu.8xh100-sxm"``). When set, skips the
+                auto-resolution from ``gpu_count`` via the Lepton API.
+                Use ``sdk.list_resource_shapes()`` to discover valid IDs
+                for the workspace.
             dedicated_node_group: Lepton node group for GPU allocation.
             num_nodes: Number of nodes for distributed training.
             mounts: Pre-built mount objects for NFS/Lustre.
@@ -156,10 +162,14 @@ class LeptonSDK:
         # Build cloud_metadata for container S3 access
         cloud_metadata = self._build_cloud_metadata()
 
-        # Auto-resolve resource shape from gpu_count
-        resource_shape, resolved_node_group = self._handler.resolve_resource_shape(
-            gpu_count, dedicated_node_group,
-        )
+        # Resource shape: explicit passthrough wins; otherwise auto-resolve
+        # from gpu_count via Lepton's API.
+        if resource_shape:
+            resolved_node_group = dedicated_node_group
+        else:
+            resource_shape, resolved_node_group = self._handler.resolve_resource_shape(
+                gpu_count, dedicated_node_group,
+            )
 
         # Auto-detect mounts if not provided
         mount_path = None
@@ -195,6 +205,7 @@ class LeptonSDK:
             resource_shape=resource_shape,
             dedicated_node_group=resolved_node_group,
             num_nodes=num_nodes,
+            num_gpus_per_node=gpu_count,    # for the multi-node NUM_GPU_PER_NODE env var
             entrypoint=entrypoint,
             mounts=mounts,
         )
@@ -286,6 +297,53 @@ class LeptonSDK:
         """Get the S3 results directory for a job."""
         entry = self._store.get_job(job_id)
         return entry.get("results_dir", "") if entry else ""
+
+    def get_job(self, job_id: str) -> dict | None:
+        """Read a job's record from the persistent store."""
+        return self._store.get_job(job_id)
+
+    def list_jobs(self, status: str | None = None) -> list[dict]:
+        """List all jobs in the persistent store, optionally filtered by status."""
+        return self._store.list_jobs(status=status)
+
+    def get_checkpoints(self, job_id: str) -> list[str]:
+        """List checkpoint files in the job's results dir.
+
+        Returns filenames (relative to ``results_dir``) filtered by typical
+        checkpoint extensions. Empty list when the job has no results dir
+        or the listing fails.
+        """
+        results = self.get_job_results_dir(job_id)
+        if not results:
+            return []
+        try:
+            files = self.list_path(results)
+        except Exception:
+            return []
+        exts = (".pth", ".tlt", ".hdf5", ".pt", ".ckpt", ".engine", ".onnx", ".trt")
+        return [f for f in files if f.lower().endswith(exts)]
+
+    # ------------------------------------------------------------------
+    # Lepton-specific introspection (restored from the pre-refactor SDK)
+    # ------------------------------------------------------------------
+
+    def list_resource_shapes(self) -> dict:
+        """List GPU resource shapes available in this workspace.
+
+        Returns the dict shape from ``LeptonHandler.get_available_instances()``:
+        ``{platform_id: {cluster, gpu_type, gpu_count, ...}}``.
+        """
+        return self._handler.get_available_instances()
+
+    def get_volumes(self, node_group_id: str | None = None) -> list[dict]:
+        """List NFS / Lustre volumes available on the node group."""
+        return self._handler.get_volumes(node_group_id)
+
+    def get_storage_permissions(
+        self, volume_name: str, node_group_id: str | None = None,
+    ) -> list[str]:
+        """Return allowed path prefixes for a named volume on the node group."""
+        return self._handler.get_storage_permissions(volume_name, node_group_id)
 
     # ------------------------------------------------------------------
     # Dataset utilities

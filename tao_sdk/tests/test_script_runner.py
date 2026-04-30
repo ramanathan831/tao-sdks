@@ -203,6 +203,18 @@ class TestArchiveExtraction:
             tar.addfile(info, io.BytesIO(data))
         path.write_bytes(tar_bytes.getvalue())
 
+    def _make_root_tar(self, path):
+        """Create a tar.gz with one file at archive root."""
+        import tarfile
+        import io
+        tar_bytes = io.BytesIO()
+        with tarfile.open(fileobj=tar_bytes, mode="w:gz") as tar:
+            data = b"hello"
+            info = tarfile.TarInfo(name="a.txt")
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+        path.write_bytes(tar_bytes.getvalue())
+
     def test_is_archive(self):
         assert _is_archive("x.tar.gz")
         assert _is_archive("x.tar")
@@ -225,16 +237,25 @@ class TestArchiveExtraction:
         assert (tmp_path / "videos" / "a.txt").read_bytes() == b"hello"
         assert (tmp_path / "videos.tar.gz.extracted").exists()
 
+    def test_extract_archive_root_files_land_in_archive_stem(self, tmp_path):
+        tar_path = tmp_path / "images.tar.gz"
+        self._make_root_tar(tar_path)
+
+        extract_archive(str(tar_path), str(tmp_path))
+
+        assert (tmp_path / "images" / "a.txt").read_bytes() == b"hello"
+        assert (tmp_path / "images.tar.gz.extracted").exists()
+
     def test_extract_archive_is_idempotent(self, tmp_path):
         tar_path = tmp_path / "videos.tar.gz"
         self._make_tar(tar_path)
         extract_archive(str(tar_path), str(tmp_path))
 
-        # Remove extracted content; marker present should cause skip
+        # Remove extracted content; stale marker should trigger re-extract.
         import shutil
         shutil.rmtree(tmp_path / "videos")
         extract_archive(str(tar_path), str(tmp_path))
-        assert not (tmp_path / "videos").exists()
+        assert (tmp_path / "videos" / "a.txt").read_bytes() == b"hello"
 
     def test_extract_archives_in_dir_walks(self, tmp_path):
         sub = tmp_path / "data"

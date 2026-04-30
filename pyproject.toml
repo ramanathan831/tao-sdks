@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nvidia-tao-sdk"
-version = "0.2.0"
+version = "0.3.0"
 description = "NVIDIA TAO Execution SDK — agentic fine-tuning interface for GPU training. Single wheel; platform support is pulled in via extras."
 requires-python = ">=3.10"
 dependencies = [
@@ -20,18 +20,27 @@ lepton = [
 ]
 # Brev handler ships in the wheel and shells out to the brev CLI binary.
 # No extra Python deps; this extra exists for naming symmetry and future
-# optional Python deps (e.g., a Python-based health checker).
+# optional Python deps.
 brev = []
+# Local Docker handler — uses the official docker Python client.
+docker = ["docker>=6.0"]
+# SLURM handler — SSH-based; stdlib only, no extra Python deps.
+slurm = []
+# Kubernetes handler — uses the official kubernetes Python client.
+kubernetes = ["kubernetes>=28.0"]
 # Convenience meta-extra.
-all = ["nvidia-tao-sdk[lepton,brev]"]
+all = ["nvidia-tao-sdk[lepton,brev,docker,slurm,kubernetes]"]
 dev = [
     "nvidia-tao-sdk[all]",
     "pytest>=7.0",
 ]
 
 [project.entry-points."tao_sdk.platforms"]
-lepton = "tao_sdk.platforms.lepton:LeptonHandler"
-brev   = "tao_sdk.platforms.brev:BrevHandler"
+lepton     = "tao_sdk.platforms.lepton:LeptonHandler"
+brev       = "tao_sdk.platforms.brev:BrevHandler"
+docker     = "tao_sdk.platforms.docker:DockerHandler"
+slurm      = "tao_sdk.platforms.slurm:SlurmHandler"
+kubernetes = "tao_sdk.platforms.kubernetes:KubernetesHandler"
 
 [tool.setuptools.packages.find]
 include = ["tao_sdk*"]

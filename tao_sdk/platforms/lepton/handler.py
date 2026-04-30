@@ -316,8 +316,15 @@ class LeptonHandler:
         for k, v in docker_env_vars.items():
             envs.append(EnvVar(name=k, value=str(v)))
         if num_nodes > 1:
+            # TAO PyTorch container contract (nvidia_tao_pytorch/core/entrypoint.py
+            # reads these to construct the torchrun command):
             envs.append(EnvVar(name="WORLD_SIZE", value=str(num_nodes)))
-            envs.append(EnvVar(name="SAVE_ON_EACH_NODE", value="True"))
+            # gpu_count was passed by the SDK; the resource_shape string format
+            # is not contractual (it's Lepton's opaque metadata.id), so we use
+            # the gpu_count the SDK already resolved rather than parsing.
+            num_gpus_per_node = kwargs.get("num_gpus_per_node") or kwargs.get("num_gpus") or 0
+            if num_gpus_per_node:
+                envs.append(EnvVar(name="NUM_GPU_PER_NODE", value=str(int(num_gpus_per_node))))
 
         # Shared memory — only set when explicitly requested via kwargs
         shared_memory_size = kwargs.get("shared_memory_size")
