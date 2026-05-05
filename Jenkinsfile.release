@@ -1,10 +1,11 @@
 // =============================================================================
 // tao-sdk — Wheel-only release pipeline
 // =============================================================================
-// - Builds and publishes the root `tao-sdk` wheel (pure Python, py3-none-any)
-// - Patches `version = "..."` in all three pyproject.toml files in lockstep
-//   (root + platforms/brev + platforms/lepton) so platform wheels and runtime
-//   metadata stay consistent, even though only the root wheel is published.
+// - Builds and publishes the single `nvidia-tao-sdk` wheel (pure Python,
+//   py3-none-any). Platform handlers (brev, lepton, docker, slurm, kubernetes)
+//   ship inside this one wheel under `tao_sdk/platforms/` and are pulled in
+//   via optional extras at install time.
+// - Patches `version = "..."` in the root pyproject.toml only.
 // - No Docker image build/push.
 // - SKIP_PROD_PROMOTE gates the final (non-RC) wheel publish.
 //
@@ -18,6 +19,8 @@
 //   configured to track the release branch and to recurse submodules).
 // - `tao-skills-external` submodule is checked out by Jenkins SCM but not
 //   needed for the wheel build itself.
+// - `deprecation-shim/` (the legacy `tao-sdk` redirect package) is NOT built
+//   or published by this pipeline.
 // =============================================================================
 
 @Library('tao-jenkins-shared-library') _
@@ -250,20 +253,10 @@ pipeline {
                         container('build-x86') {
                             catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
                                 withGitLabStatus('x86_dependency_install') {
-                                    // We don't use `pip install .[dev]` because the dev extra
-                                    // references `tao-sdk-lepton`, which only exists locally
-                                    // in platforms/lepton/ — pip can't resolve it from PyPI.
-                                    //
-                                    // Install order:
-                                    //   1. root (provides nvidia-tao-sdk for the platforms' deps)
-                                    //   2. platforms (resolve nvidia-tao-sdk against the editable install)
-                                    //   3. pytest (test runner)
-                                    sh '''
-                                        pip install -e .
-                                        pip install -e platforms/brev
-                                        pip install -e platforms/lepton
-                                        pip install pytest
-                                    '''
+                                    // Single wheel: install the root package with the `dev`
+                                    // extra, which pulls in `nvidia-tao-sdk[all]` (lepton,
+                                    // brev, docker, slurm, kubernetes) plus pytest.
+                                    sh 'pip install -e ".[dev]"'
                                 }
                             }
                         }
@@ -295,13 +288,11 @@ pipeline {
                                     script {
                                         sh "rm -rf dist/*.whl || true"
 
-                                        // Patch all three pyproject.toml files in lockstep,
-                                        // then build only the root tao-sdk wheel.
+                                        // Patch the root pyproject.toml version and build
+                                        // the single tao-sdk wheel.
                                         sh """
                                             sed -i 's/^version = \\".*\\"/version = \\"${RC_VER}\\"/' pyproject.toml
-                                            sed -i 's/^version = \\".*\\"/version = \\"${RC_VER}\\"/' platforms/brev/pyproject.toml
-                                            sed -i 's/^version = \\".*\\"/version = \\"${RC_VER}\\"/' platforms/lepton/pyproject.toml
-                                            grep '^version' pyproject.toml platforms/brev/pyproject.toml platforms/lepton/pyproject.toml
+                                            grep '^version' pyproject.toml
                                             python -m build --wheel
                                             ls -la dist/
                                         """
@@ -339,12 +330,10 @@ pipeline {
                                     script {
                                         sh "rm -rf dist/*.whl || true"
 
-                                        // Re-patch all three pyproject.toml files to FINAL_VER, then rebuild.
+                                        // Re-patch the root pyproject.toml to FINAL_VER, then rebuild.
                                         sh """
                                             sed -i 's/^version = \\".*\\"/version = \\"${FINAL_VER}\\"/' pyproject.toml
-                                            sed -i 's/^version = \\".*\\"/version = \\"${FINAL_VER}\\"/' platforms/brev/pyproject.toml
-                                            sed -i 's/^version = \\".*\\"/version = \\"${FINAL_VER}\\"/' platforms/lepton/pyproject.toml
-                                            grep '^version' pyproject.toml platforms/brev/pyproject.toml platforms/lepton/pyproject.toml
+                                            grep '^version' pyproject.toml
                                             python -m build --wheel
                                             ls -la dist/
                                         """
