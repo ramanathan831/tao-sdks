@@ -78,6 +78,12 @@ class SlurmSDK:
         )
         return {k: os.environ[k] for k in keys if k in os.environ}
 
+    def _results_root_prefix(self) -> str:
+        """Lustre prefix injected as ``TAO_RESULTS_ROOT`` in the container.
+        Handler auto-fills ``base_results_dir``, so this always returns a
+        path. No S3 upload — avoids GPU-idle scheduler kill."""
+        return f"{self._handler.base_results_dir.rstrip('/')}/results"
+
     # ------------------------------------------------------------------
     # Job submission
     # ------------------------------------------------------------------
@@ -88,8 +94,6 @@ class SlurmSDK:
         command: str,
         gpu_count: int = 1,
         env_vars: dict | None = None,
-        inputs: dict | None = None,
-        outputs: list | None = None,
         hooks: dict | None = None,
         # SLURM-specific:
         num_nodes: int = 1,
@@ -99,16 +103,18 @@ class SlurmSDK:
     ) -> Job:
         """Submit a job to SLURM.
 
+        The agent constructs ``command`` itself — typically by calling
+        ``tao_sdk.script_runner.build_entrypoint(...)`` first to inline the
+        in-container runtime + S3/HF/NGC download + spec rewriting + output
+        upload.
+
         Args:
             image: Container image URI (Pyxis pulls and converts to SQSH).
-            command: Full shell command to run inside the container.
+            command: Full shell command. Runs as-is inside the container —
+                no SDK wrapping. Use ``build_entrypoint`` for S3 I/O.
             gpu_count: Number of GPUs **per node**.
-            env_vars: Additional container env vars. S3/NGC/HF credentials
-                are auto-injected from os.environ.
-            inputs: Files to download into the container before the command.
-                Use ``lustre:///...`` URIs for cluster-local data; ``s3://``
-                also supported via the SDK entrypoint script_runner.
-            outputs: Container paths to upload after the command completes.
+            env_vars: Additional container env vars (S3/NGC/HF credentials
+                auto-injected from os.environ).
             hooks: Callbacks: on_complete, on_error, on_epoch_milestone.
             num_nodes: Multi-node distributed training. Default 1.
             partition: SLURM partition (queue) override.
@@ -117,14 +123,6 @@ class SlurmSDK:
         """
         job_id = str(uuid.uuid4())
 
-        has_s3 = bool(inputs) or bool(outputs)
-        if has_s3:
-            bucket = os.environ.get("S3_BUCKET_NAME", "")
-            if not bucket:
-                raise CredentialError(
-                    "S3_BUCKET_NAME env var required for jobs with S3 inputs/outputs."
-                )
-
         bucket = os.environ.get("S3_BUCKET_NAME", "")
         results_dir = (
             f"lustre://{self._handler.base_results_dir}/results/{job_id}"
@@ -132,7 +130,9 @@ class SlurmSDK:
             else (f"s3://{bucket}/results/{job_id}" if bucket else "")
         )
 
-        # Build container env — inject S3/NGC/HF creds for script_runner
+        # Build container env — inject S3 creds (for s3:// inputs via fsspec)
+        # plus NGC/HF creds. No S3_BUCKET_NAME — outputs always go to Lustre
+        # via TAO_RESULTS_ROOT, never S3.
         container_env = dict(env_vars or {})
         _CRED_TO_ENV = {
             "ACCESS_KEY": "AWS_ACCESS_KEY_ID",
@@ -146,13 +146,13 @@ class SlurmSDK:
             if val and env_key not in container_env:
                 container_env[env_key] = val
 
+        container_env["TAO_JOB_ID"] = job_id
+        container_env["TAO_RESULTS_ROOT"] = self._results_root_prefix()
+
         cloud_metadata = self._build_cloud_metadata()
 
-        wrapped_command = self._wrap_command_with_io(
-            command, inputs, outputs, results_dir, job_id, mount_path=None,
-        )
-
-        entrypoint = {"command": wrapped_command, "args_template": ""}
+        # Agent's command runs as-is.
+        entrypoint = {"command": command, "args_template": ""}
 
         self._store.create_job(
             job_id=job_id, network_arch="", action="",
@@ -346,7 +346,3 @@ class SlurmSDK:
             }
         }
 
-    @staticmethod
-    def _wrap_command_with_io(command, inputs, outputs, results_dir, job_id, mount_path=None):
-        from tao_sdk.io_wrapper import wrap_command_with_io
-        return wrap_command_with_io(command, inputs, outputs, results_dir, job_id, mount_path)

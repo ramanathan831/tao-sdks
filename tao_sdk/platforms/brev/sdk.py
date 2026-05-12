@@ -66,6 +66,14 @@ class BrevSDK:
         self._monitor.start()
         self._jobs: dict[str, Job] = {}
 
+    def _results_root_prefix(self, mounts: list | None = None) -> str | None:
+        """Brev shells out to ``docker run``; same rules as the local Docker SDK.
+        ``/results`` if a bind mount targets it, else ``None``."""
+        for m in mounts or []:
+            if isinstance(m, dict) and m.get("container_path", "").rstrip("/") == "/results":
+                return "/results"
+        return None
+
     # ------------------------------------------------------------------
     # Job submission
     # ------------------------------------------------------------------
@@ -76,45 +84,41 @@ class BrevSDK:
         command: str,
         gpu_count: int = 1,
         env_vars: dict | None = None,
-        inputs: dict | None = None,
-        outputs: list | None = None,
         # Brev-specific:
         instance_id: str | None = None,
         gpu_type: str | None = None,
     ) -> Job:
         """Submit a job to a Brev GPU instance.
 
+        The agent constructs ``command`` itself — typically by calling
+        ``tao_sdk.script_runner.build_entrypoint(...)`` first to inline the
+        in-container runtime + S3/HF/NGC download + spec rewriting + output
+        upload, then passing the resulting command string here.
+
         Args:
             image: Container image URI.
-            command: Full shell command (agent builds this).
+            command: Full shell command. Runs as-is inside the container —
+                no SDK wrapping. Use ``build_entrypoint`` for S3 I/O.
             gpu_count: Number of GPUs.
-            env_vars: Additional container env vars.
-            inputs: Files to download into container. {container_path: s3_uri}.
-            outputs: Container paths to upload after command completes.
+            env_vars: Additional container env vars (S3/NGC/HF credentials
+                auto-injected from os.environ).
             instance_id: Reuse an existing Brev instance. If None, creates new.
             gpu_type: GPU type for new instance (e.g., 'A100', 'L40S').
         """
         job_id = str(uuid.uuid4())
 
-        # Validate S3 credentials if needed
-        has_s3 = bool(inputs) or bool(outputs)
-        if has_s3:
-            bucket = os.environ.get("S3_BUCKET_NAME", "")
-            if not bucket:
-                raise CredentialError(
-                    "S3_BUCKET_NAME env var required for jobs with inputs/outputs."
-                )
-
-        # Results dir
+        # Results dir for SDK / store metadata only (the agent's
+        # build_entrypoint handles any actual S3 I/O inside the container).
         bucket = os.environ.get("S3_BUCKET_NAME", "")
         results_dir = f"s3://{bucket}/results/{job_id}" if bucket else ""
 
-        # Build container env vars
+        # Build container env vars + script_runner contract.
         container_env = dict(env_vars or {})
         _CRED_TO_ENV = {
             "ACCESS_KEY": "AWS_ACCESS_KEY_ID",
             "SECRET_KEY": "AWS_SECRET_ACCESS_KEY",
             "S3_ENDPOINT_URL": "AWS_ENDPOINT_URL",
+            "S3_BUCKET_NAME": "S3_BUCKET_NAME",     # cloud fallback when no /results bind
             "HF_TOKEN": "HF_TOKEN",
             "NGC_KEY": "NGC_KEY",
         }
@@ -123,16 +127,18 @@ class BrevSDK:
             if val and env_key not in container_env:
                 container_env[env_key] = val
 
-        # Wrap command with I/O: download → run → upload
-        wrapped_command = self._wrap_command_with_io(
-            command, inputs, outputs, results_dir, job_id,
-        )
+        container_env["TAO_JOB_ID"] = job_id
+        # Brev's create_job doesn't yet expose mounts; when added, pass through.
+        prefix = self._results_root_prefix()
+        if prefix:
+            container_env["TAO_RESULTS_ROOT"] = prefix
 
-        # Build the full docker run command for the Brev instance
+        # Build the full docker run command for the Brev instance —
+        # agent's command runs as-is inside the container.
         env_flags = " ".join(f"-e {k}={v}" for k, v in container_env.items()) if container_env else ""
         docker_command = (
             f"docker run --gpus all --rm {env_flags} "
-            f"{image} /bin/bash -c '{wrapped_command}'"
+            f"{image} /bin/bash -c '{command}'"
         )
 
         # Build entrypoint for handler
@@ -318,8 +324,3 @@ class BrevSDK:
         if ep:
             storage_opts["client_kwargs"] = {"endpoint_url": ep}
         return fsspec.filesystem("s3", **storage_opts)
-
-    @staticmethod
-    def _wrap_command_with_io(command, inputs, outputs, results_dir, job_id):
-        from tao_sdk.io_wrapper import wrap_command_with_io
-        return wrap_command_with_io(command, inputs, outputs, results_dir, job_id)

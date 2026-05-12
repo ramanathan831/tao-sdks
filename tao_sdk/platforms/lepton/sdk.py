@@ -87,6 +87,22 @@ class LeptonSDK:
         )
         return {k: os.environ[k] for k in keys if k in os.environ}
 
+    def _results_root_prefix(self) -> str | None:
+        """Mount-based prefix injected as ``TAO_RESULTS_ROOT`` in the container.
+
+        Returns the mount path (e.g. ``/mnt/my-volume/results``) when a
+        workspace volume is attached, otherwise ``None`` — script_runner
+        falls back to ``s3://$S3_BUCKET_NAME/results/<job_id>`` for upload.
+        """
+        try:
+            mount_path, _ = self._handler.get_mount_objects()
+        except Exception as e:
+            logger.warning("Could not detect Lepton mounts: %s", e)
+            return None
+        if mount_path:
+            return f"{mount_path.rstrip('/')}/results"
+        return None
+
     # ------------------------------------------------------------------
     # Job submission
     # ------------------------------------------------------------------
@@ -97,8 +113,6 @@ class LeptonSDK:
         command: str,
         gpu_count: int = 1,
         env_vars: dict | None = None,
-        inputs: dict | None = None,
-        outputs: list | None = None,
         hooks: dict | None = None,
         # Lepton-specific:
         resource_shape: str | None = None,
@@ -108,18 +122,19 @@ class LeptonSDK:
     ) -> Job:
         """Submit a job to Lepton.
 
+        The agent constructs ``command`` itself — typically by calling
+        ``tao_sdk.script_runner.build_entrypoint(...)`` first to inline the
+        in-container runtime + S3/HF/NGC download + spec rewriting + output
+        upload, then passing the resulting command string here.
+
         Args:
             image: Container image URI.
-            command: Full shell command built by the agent. Can include
-                heredocs, spec file writing, training commands — anything.
-                Runs directly inside the container shell.
+            command: Full shell command. Runs directly inside the container
+                shell as-is — the SDK does not wrap it. Use ``build_entrypoint``
+                to bake S3 I/O / spec rewriting into the command.
             gpu_count: Number of GPUs. Auto-resolved to resource shape.
             env_vars: Additional container env vars. S3/NGC/HF credentials
                 are auto-injected from os.environ.
-            inputs: S3 files to download into the container before the
-                command runs. Dict of {container_path: s3_uri}.
-            outputs: Container paths to upload to S3 after the command
-                completes. List of container paths.
             hooks: Callbacks: on_complete, on_error, on_epoch_milestone.
             resource_shape: Optional explicit Lepton resource-shape ID
                 (e.g., ``"gpu.8xh100-sxm"``). When set, skips the
@@ -132,25 +147,18 @@ class LeptonSDK:
         """
         job_id = str(uuid.uuid4())
 
-        # Validate S3 credentials if inputs/outputs reference S3
-        has_s3 = bool(inputs) or bool(outputs)
-        if has_s3:
-            bucket = os.environ.get("S3_BUCKET_NAME", "")
-            if not bucket:
-                raise CredentialError(
-                    "S3_BUCKET_NAME env var required for jobs with inputs/outputs."
-                )
-
-        # Results dir
+        # Results dir for SDK / store metadata only (no S3 wrapping happens
+        # here — if the agent wants S3 I/O they call build_entrypoint).
         bucket = os.environ.get("S3_BUCKET_NAME", "")
         results_dir = f"s3://{bucket}/results/{job_id}" if bucket else ""
 
-        # Build container env vars — auto-inject credentials
+        # Build container env vars — auto-inject credentials + script_runner contract.
         container_env = dict(env_vars or {})
         _CRED_TO_ENV = {
             "ACCESS_KEY": "AWS_ACCESS_KEY_ID",
             "SECRET_KEY": "AWS_SECRET_ACCESS_KEY",
             "S3_ENDPOINT_URL": "AWS_ENDPOINT_URL",
+            "S3_BUCKET_NAME": "S3_BUCKET_NAME",     # script_runner cloud fallback
             "HF_TOKEN": "HF_TOKEN",
             "NGC_KEY": "NGC_KEY",
         }
@@ -158,6 +166,12 @@ class LeptonSDK:
             val = os.environ.get(cred_key, "")
             if val and env_key not in container_env:
                 container_env[env_key] = val
+
+        # script_runner contract: job_id (always) + mount-based results root (optional).
+        container_env["TAO_JOB_ID"] = job_id
+        prefix = self._results_root_prefix()
+        if prefix:
+            container_env["TAO_RESULTS_ROOT"] = prefix
 
         # Build cloud_metadata for container S3 access
         cloud_metadata = self._build_cloud_metadata()
@@ -172,19 +186,13 @@ class LeptonSDK:
             )
 
         # Auto-detect mounts if not provided
-        mount_path = None
         if not mounts:
-            mount_path, auto_mounts = self._handler.get_mount_objects()
+            _mount_path, auto_mounts = self._handler.get_mount_objects()
             if auto_mounts:
                 mounts = auto_mounts
 
-        # Wrap command with I/O: download inputs → run command → upload outputs
-        wrapped_command = self._wrap_command_with_io(
-            command, inputs, outputs, results_dir, job_id, mount_path,
-        )
-
-        # Build entrypoint
-        entrypoint = {"command": wrapped_command, "args_template": ""}
+        # Build entrypoint — agent's command runs as-is.
+        entrypoint = {"command": command, "args_template": ""}
 
         # Store job
         self._store.create_job(
@@ -423,8 +431,3 @@ class LeptonSDK:
             }
         }
         return cloud_metadata
-
-    @staticmethod
-    def _wrap_command_with_io(command, inputs, outputs, results_dir, job_id, mount_path=None):
-        from tao_sdk.io_wrapper import wrap_command_with_io
-        return wrap_command_with_io(command, inputs, outputs, results_dir, job_id, mount_path)

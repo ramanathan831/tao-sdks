@@ -78,6 +78,18 @@ class KubernetesSDK:
         )
         return {k: os.environ[k] for k in keys if k in os.environ}
 
+    def _results_root_prefix(
+        self,
+        volume_mounts: list | None = None,
+    ) -> str | None:
+        """``/results`` if a volume mount targets it (PVC/hostPath/etc.),
+        else ``None`` (script_runner falls back to S3 or container-ephemeral)."""
+        for vm in volume_mounts or []:
+            mount_path = (vm.get("mountPath") if isinstance(vm, dict) else getattr(vm, "mount_path", None)) or ""
+            if mount_path.rstrip("/") == "/results":
+                return "/results"
+        return None
+
     # ------------------------------------------------------------------
     # Job submission
     # ------------------------------------------------------------------
@@ -88,8 +100,6 @@ class KubernetesSDK:
         command: str,
         gpu_count: int = 1,
         env_vars: dict | None = None,
-        inputs: dict | None = None,
-        outputs: list | None = None,
         hooks: dict | None = None,
         # Kubernetes-specific:
         num_nodes: int = 1,
@@ -104,22 +114,24 @@ class KubernetesSDK:
         + headless Service for PyTorch-distributed rendezvous (requires
         k8s 1.28+ for stable pod hostnames).
 
+        The agent constructs ``command`` itself — typically by calling
+        ``tao_sdk.script_runner.build_entrypoint(...)`` first to inline the
+        in-container runtime + S3/HF/NGC download + spec rewriting + output
+        upload.
+
         Args:
             image: Container image URI.
-            command: Full shell command built by the agent.
+            command: Full shell command. Runs as-is inside the container —
+                no SDK wrapping. Use ``build_entrypoint`` for S3 I/O.
             gpu_count: Number of GPUs **per node** (mapped to
                 ``nvidia.com/gpu`` resource). The handler raises
                 ``RuntimeError`` if the cluster has fewer allocatable GPUs
                 (typically because the NVIDIA GPU Operator isn't installed).
-            env_vars: Additional container env vars. S3/NGC/HF credentials
-                are auto-injected from os.environ. For multi-node, the SDK
+            env_vars: Additional container env vars (S3/NGC/HF credentials
+                auto-injected from os.environ). For multi-node, the SDK
                 also injects ``NODE_RANK``, ``WORLD_SIZE``, ``MASTER_ADDR``,
                 ``MASTER_PORT`` so PyTorch-distributed init works without
                 user setup.
-            inputs: S3 files to download into the container before the
-                command runs. Dict of {container_path: s3_uri}.
-            outputs: Container paths to upload to S3 after the command
-                completes.
             hooks: Callbacks: on_complete, on_error, on_epoch_milestone.
             num_nodes: Multi-node distributed training. Default 1. When
                 ``> 1``, submits an Indexed Job + headless Service.
@@ -131,23 +143,16 @@ class KubernetesSDK:
         """
         job_id = str(uuid.uuid4())
 
-        has_s3 = bool(inputs) or bool(outputs)
-        if has_s3:
-            bucket = os.environ.get("S3_BUCKET_NAME", "")
-            if not bucket:
-                raise CredentialError(
-                    "S3_BUCKET_NAME env var required for jobs with inputs/outputs."
-                )
-
         bucket = os.environ.get("S3_BUCKET_NAME", "")
         results_dir = f"s3://{bucket}/results/{job_id}" if bucket else ""
 
-        # Build container env — inject S3/NGC/HF creds for script_runner
+        # Build container env — inject S3/NGC/HF creds + script_runner contract.
         container_env = dict(env_vars or {})
         _CRED_TO_ENV = {
             "ACCESS_KEY": "AWS_ACCESS_KEY_ID",
             "SECRET_KEY": "AWS_SECRET_ACCESS_KEY",
             "S3_ENDPOINT_URL": "AWS_ENDPOINT_URL",
+            "S3_BUCKET_NAME": "S3_BUCKET_NAME",     # cloud fallback when no /results PVC
             "HF_TOKEN": "HF_TOKEN",
             "NGC_KEY": "NGC_KEY",
         }
@@ -156,13 +161,17 @@ class KubernetesSDK:
             if val and env_key not in container_env:
                 container_env[env_key] = val
 
+        container_env["TAO_JOB_ID"] = job_id
+        # K8s create_job doesn't yet expose volume_mounts; when added, pass
+        # through to _results_root_prefix(...) here.
+        prefix = self._results_root_prefix()
+        if prefix:
+            container_env["TAO_RESULTS_ROOT"] = prefix
+
         cloud_metadata = self._build_cloud_metadata()
 
-        wrapped_command = self._wrap_command_with_io(
-            command, inputs, outputs, results_dir, job_id, mount_path=None,
-        )
-
-        entrypoint = {"command": wrapped_command, "args_template": ""}
+        # Agent's command runs as-is.
+        entrypoint = {"command": command, "args_template": ""}
 
         self._store.create_job(
             job_id=job_id, network_arch="", action="",
@@ -354,7 +363,3 @@ class KubernetesSDK:
             }
         }
 
-    @staticmethod
-    def _wrap_command_with_io(command, inputs, outputs, results_dir, job_id, mount_path=None):
-        from tao_sdk.io_wrapper import wrap_command_with_io
-        return wrap_command_with_io(command, inputs, outputs, results_dir, job_id, mount_path)

@@ -75,6 +75,14 @@ class DockerSDK:
         )
         return {k: os.environ[k] for k in keys if k in os.environ}
 
+    def _results_root_prefix(self, mounts: list | None = None) -> str | None:
+        """``/results`` if a bind mount targets it, else ``None`` (script_runner
+        falls back to ``s3://$S3_BUCKET_NAME`` or container-ephemeral)."""
+        for m in mounts or []:
+            if isinstance(m, dict) and m.get("container_path", "").rstrip("/") == "/results":
+                return "/results"
+        return None
+
     # ------------------------------------------------------------------
     # Job submission
     # ------------------------------------------------------------------
@@ -85,46 +93,39 @@ class DockerSDK:
         command: str,
         gpu_count: int = 1,
         env_vars: dict | None = None,
-        inputs: dict | None = None,
-        outputs: list | None = None,
         hooks: dict | None = None,
         # Docker-specific:
         mounts: list | None = None,
     ) -> Job:
         """Submit a job to the local Docker daemon.
 
+        The agent constructs ``command`` itself — typically by calling
+        ``tao_sdk.script_runner.build_entrypoint(...)`` first to inline the
+        in-container runtime + S3/HF/NGC download + spec rewriting + output
+        upload.
+
         Args:
             image: Container image URI.
-            command: Full shell command built by the agent.
+            command: Full shell command. Runs as-is inside the container —
+                no SDK wrapping. Use ``build_entrypoint`` for S3 I/O.
             gpu_count: Number of GPUs (passed via ``--gpus``). Use ``-1`` for all.
-            env_vars: Additional container env vars. S3/NGC/HF credentials
-                are auto-injected from os.environ.
-            inputs: S3 files to download into the container before the
-                command runs. Dict of {container_path: s3_uri}.
-            outputs: Container paths to upload to S3 after the command
-                completes.
+            env_vars: Additional container env vars (S3/NGC/HF credentials
+                auto-injected from os.environ).
             hooks: Callbacks: on_complete, on_error, on_epoch_milestone.
             mounts: Extra bind mounts (list of {host_path, container_path}).
         """
         job_id = str(uuid.uuid4())
 
-        has_s3 = bool(inputs) or bool(outputs)
-        if has_s3:
-            bucket = os.environ.get("S3_BUCKET_NAME", "")
-            if not bucket:
-                raise CredentialError(
-                    "S3_BUCKET_NAME env var required for jobs with inputs/outputs."
-                )
-
         bucket = os.environ.get("S3_BUCKET_NAME", "")
         results_dir = f"s3://{bucket}/results/{job_id}" if bucket else ""
 
-        # Build container env — inject S3/NGC/HF creds for script_runner
+        # Build container env — inject S3/NGC/HF creds + script_runner contract.
         container_env = dict(env_vars or {})
         _CRED_TO_ENV = {
             "ACCESS_KEY": "AWS_ACCESS_KEY_ID",
             "SECRET_KEY": "AWS_SECRET_ACCESS_KEY",
             "S3_ENDPOINT_URL": "AWS_ENDPOINT_URL",
+            "S3_BUCKET_NAME": "S3_BUCKET_NAME",     # cloud fallback when no /results bind
             "HF_TOKEN": "HF_TOKEN",
             "NGC_KEY": "NGC_KEY",
         }
@@ -133,13 +134,15 @@ class DockerSDK:
             if val and env_key not in container_env:
                 container_env[env_key] = val
 
+        container_env["TAO_JOB_ID"] = job_id
+        prefix = self._results_root_prefix(mounts)
+        if prefix:
+            container_env["TAO_RESULTS_ROOT"] = prefix
+
         cloud_metadata = self._build_cloud_metadata()
 
-        wrapped_command = self._wrap_command_with_io(
-            command, inputs, outputs, results_dir, job_id, mount_path=None,
-        )
-
-        entrypoint = {"command": wrapped_command, "args_template": ""}
+        # Agent's command runs as-is.
+        entrypoint = {"command": command, "args_template": ""}
 
         self._store.create_job(
             job_id=job_id, network_arch="", action="",
@@ -323,7 +326,3 @@ class DockerSDK:
             }
         }
 
-    @staticmethod
-    def _wrap_command_with_io(command, inputs, outputs, results_dir, job_id, mount_path=None):
-        from tao_sdk.io_wrapper import wrap_command_with_io
-        return wrap_command_with_io(command, inputs, outputs, results_dir, job_id, mount_path)

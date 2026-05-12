@@ -287,3 +287,32 @@ def test_credential_error_when_no_auth_available():
              patch("kubernetes.config", fake_config):
             with pytest.raises(CredentialError, match="kubectl"):
                 KubernetesHandler(validate=False)
+
+
+# ---------------------------------------------------------------------------
+# _results_root_prefix — what gets injected as TAO_RESULTS_ROOT
+# ---------------------------------------------------------------------------
+
+def test_k8s_results_root_prefix_is_results_when_pvc_mounted():
+    """A volume mount at /results signals 'I have a PVC for outputs' — prefix
+    is /results, runner writes directly, no cloud upload."""
+    from tao_sdk.platforms.kubernetes.sdk import KubernetesSDK
+    sdk = object.__new__(KubernetesSDK)
+    vms = [{"name": "results", "mountPath": "/results"}]
+    assert sdk._results_root_prefix(volume_mounts=vms) == "/results"
+
+
+def test_k8s_results_root_prefix_is_none_without_pvc():
+    """No /results PVC → no TAO_RESULTS_ROOT. script_runner falls back to S3
+    (if S3_BUCKET_NAME) or container-ephemeral with warning."""
+    from tao_sdk.platforms.kubernetes.sdk import KubernetesSDK
+    sdk = object.__new__(KubernetesSDK)
+    assert sdk._results_root_prefix() is None
+
+
+def test_k8s_results_root_prefix_handles_object_style_volume_mount():
+    """V1VolumeMount-shaped objects (with .mount_path) also work."""
+    from tao_sdk.platforms.kubernetes.sdk import KubernetesSDK
+    sdk = object.__new__(KubernetesSDK)
+    obj = type("VM", (), {"mount_path": "/results"})()
+    assert sdk._results_root_prefix(volume_mounts=[obj]) == "/results"

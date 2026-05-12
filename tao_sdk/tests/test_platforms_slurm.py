@@ -71,3 +71,32 @@ def test_from_credentials_error_message_no_secrets_json(monkeypatch):
         assert ".env" in str(e)
     else:
         pytest.fail("Expected CredentialError")
+
+
+def test_results_root_prefix_is_lustre_path():
+    """SLURM never uses S3 — Lustre is the persistence layer (avoids
+    GPU-idle scheduler kill). The prefix gets injected into the container
+    as ``TAO_RESULTS_ROOT``; script_runner appends the job id at runtime."""
+    from tao_sdk.platforms.slurm.handler import SlurmHandler
+    from tao_sdk.platforms.slurm.sdk import SlurmSDK
+    handler = SlurmHandler(
+        slurm_user="alice", slurm_hostnames=["login01"],
+        base_results_dir="/lustre/fsw/tao",
+    )
+    sdk = object.__new__(SlurmSDK)
+    sdk._handler = handler
+    assert sdk._results_root_prefix() == "/lustre/fsw/tao/results"
+
+
+def test_results_root_prefix_uses_handler_default_when_not_set():
+    """Handler auto-fills base_results_dir from SLURM_BASE_RESULTS_DIR or
+    a per-user Lustre template — matches TAO Core's convention. SDK never
+    raises; just reads what the handler computed."""
+    from tao_sdk.platforms.slurm.handler import SlurmHandler
+    from tao_sdk.platforms.slurm.sdk import SlurmSDK
+    handler = SlurmHandler(slurm_user="alice", slurm_hostnames=["login01"])
+    sdk = object.__new__(SlurmSDK)
+    sdk._handler = handler
+    prefix = sdk._results_root_prefix()
+    assert prefix.endswith("/results")
+    assert handler.base_results_dir in prefix

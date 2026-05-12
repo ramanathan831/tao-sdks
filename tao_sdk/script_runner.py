@@ -26,13 +26,17 @@ or dependency installation needed beyond fsspec.
 from __future__ import annotations
 
 import argparse
+import base64
 import fnmatch
 import json
 import logging
 import os
+import shlex
 import shutil
 import subprocess
 import sys
+import uuid
+from pathlib import Path
 
 import fsspec
 
@@ -188,13 +192,15 @@ def _download_ptm_from_specs(specs: dict, results_dir: str, _prefix: str = ""):
             if not os.path.exists(local_dir) or not os.listdir(local_dir):
                 raise RuntimeError(f"PTM download produced no files at {local_dir}")
 
-            # NGC/HF downloads produce a directory. Find the actual model file inside.
-            # Search for common model file extensions.
+            # NGC downloads of single-file checkpoints (.tlt, .pth, etc.) need
+            # the file path, not the dir. HF multi-shard downloads need the dir
+            # (config.json + index + shards) so from_pretrained() can read it.
+            # Match TAO Core's search_for_ptm extension list — .safetensors and
+            # .bin are intentionally excluded so HF dirs fall through to the
+            # ``local_path = local_dir`` default below.
             local_path = local_dir
             if os.path.isdir(local_dir):
-                # Same extensions as TAO Core's search_for_ptm()
-                model_extensions = ('.pth', '.pth.tar', '.pt', '.ckpt', '.hdf5', '.tlt',
-                                    '.safetensors', '.bin')
+                model_extensions = ('.pth', '.pth.tar', '.pt', '.ckpt', '.hdf5', '.tlt')
                 for root, dirs, files in os.walk(local_dir):
                     for f in files:
                         if any(f.endswith(ext) for ext in model_extensions):
@@ -674,24 +680,39 @@ def run(specs: dict, job_id: str, command: str, inputs: dict,
     else:
         output_keys = {}
 
-    # Rewrite output paths to local (or Lustre for persistence across jobs)
+    # Resolve where outputs should land (platform policy via env vars; not
+    # the agent's concern). Auto-fill any model-natural relative defaults
+    # like cosmos-rl's ``output_dir: "output"``. Agent URIs / absolute paths
+    # are preserved.
+    results_root, results_kind = _resolve_results_root(job_id)
+    _autofill_output_destinations(specs, None, output_keys, results_root)
+
+    # Three branches:
+    #   1. Remote URI → rewrite spec to local; queue upload back at end of run.
+    #   2. Absolute local path (mount or ephemeral) → use directly; no upload.
+    #   3. Anything else → defensive raise (auto-fill should have prevented).
     output_remote_map = {}
     for spec_key, output_cfg in output_keys.items():
         remote_path = _get_nested(specs, spec_key)
         if remote_path and _is_remote(remote_path):
             if mount_path:
-                # Write to Lustre — persists for downstream jobs (e.g., gap analysis)
                 local_path = _s3_to_lustre(remote_path, mount_path)
             else:
                 local_path = os.path.join(results_dir, spec_key.replace(".", "_"))
             os.makedirs(local_path, exist_ok=True)
             output_remote_map[local_path] = remote_path
             _set_nested(specs, spec_key, local_path)
-        elif not remote_path:
-            local_path = os.path.join(results_dir, spec_key.replace(".", "_"))
+        elif isinstance(remote_path, str) and remote_path.startswith("/"):
+            local_path = remote_path
             os.makedirs(local_path, exist_ok=True)
             _set_nested(specs, spec_key, local_path)
-            output_remote_map[local_path] = ""
+        else:
+            raise RuntimeError(
+                f"Output spec key {spec_key!r} has unexpected non-string value "
+                f"{remote_path!r}. Auto-fill should have produced an absolute "
+                f"path; this likely means the spec was constructed with an "
+                f"unsupported type at this key."
+            )
 
     # Phase 1.5: Download NGC/HuggingFace models referenced in spec values.
     # Scan all spec values for ngc:// or hf_model:// URIs and download them
@@ -723,13 +744,17 @@ def run(specs: dict, job_id: str, command: str, inputs: dict,
         sys.exit(result.returncode)
 
     # Phase 4: Upload outputs
+    uploaded = 0
     for local_path, remote_path in output_remote_map.items():
         if remote_path and os.path.isdir(local_path):
             upload_results(local_path, remote_path, upload_excludes)
+            uploaded += 1
         elif remote_path and os.path.isfile(local_path):
             with open(local_path, "rb") as src, fsspec.open(remote_path, "wb") as dst:
                 shutil.copyfileobj(src, dst)
             logger.info("Uploaded: %s", remote_path)
+            uploaded += 1
+    _log_outputs_summary(output_keys, uploaded, results_root, results_kind)
 
     logger.info("Job complete.")
 
@@ -855,12 +880,16 @@ def run_args(args_dict: dict, job_id: str, command: str, inputs: dict,
     else:
         output_keys_args = {}
 
-    # Rewrite output paths to local
+    # Auto-fill relative defaults using the runtime-resolved destination.
+    results_root, results_kind = _resolve_results_root(job_id)
+    _autofill_output_destinations(None, args_dict, output_keys_args, results_root)
+
+    # Three branches mirror run(): remote URI → upload; absolute → direct; else defensive.
     output_remote_map = {}
     for arg_name, output_cfg in output_keys_args.items():
         remote_path = args_dict.get(arg_name)
+        output_type = output_cfg.get("type", "folder") if isinstance(output_cfg, dict) else "folder"
         if remote_path and _is_remote(remote_path):
-            output_type = output_cfg.get("type", "folder") if isinstance(output_cfg, dict) else "folder"
             if mount_path:
                 local_path = _s3_to_lustre(remote_path, mount_path)
             else:
@@ -871,6 +900,18 @@ def run_args(args_dict: dict, job_id: str, command: str, inputs: dict,
                 os.makedirs(os.path.dirname(local_path), exist_ok=True)
             output_remote_map[local_path] = remote_path
             args_dict[arg_name] = local_path
+        elif isinstance(remote_path, str) and remote_path.startswith("/"):
+            if output_type == "folder":
+                os.makedirs(remote_path, exist_ok=True)
+            else:
+                os.makedirs(os.path.dirname(remote_path), exist_ok=True)
+            args_dict[arg_name] = remote_path
+        else:
+            raise RuntimeError(
+                f"Output arg {arg_name!r} has unexpected non-string value "
+                f"{remote_path!r}. Auto-fill should have produced an absolute "
+                f"path."
+            )
 
     # Phase 2: Build and run command with CLI args
     # Build CLI args: --key 'value' for regular args, --key for flags
@@ -888,23 +929,284 @@ def run_args(args_dict: dict, job_id: str, command: str, inputs: dict,
         sys.exit(result.returncode)
 
     # Phase 3: Upload outputs
+    uploaded = 0
     for local_path, remote_path in output_remote_map.items():
         if remote_path and os.path.isdir(local_path):
             upload_results(local_path, remote_path, upload_excludes)
+            uploaded += 1
         elif remote_path and os.path.isfile(local_path):
             with open(local_path, "rb") as src, fsspec.open(remote_path, "wb") as dst:
                 shutil.copyfileobj(src, dst)
             logger.info("Uploaded: %s → %s", local_path, remote_path)
+            uploaded += 1
+    _log_outputs_summary(output_keys_args, uploaded, results_root, results_kind)
 
     logger.info("Job complete.")
 
 
+def run_passthrough(inputs: dict | None, command: str, outputs: list | None,
+                    job_id: str, upload_excludes: list[str] | None = None,
+                    mount_path: str | None = None):
+    """Passthrough mode: download inputs by URI scheme, run command verbatim,
+    upload outputs.
+
+    No spec rewriting, no config file writing. ``inputs`` is path-keyed:
+    ``{container_path: uri}`` where ``uri`` is one of ``s3://``,
+    ``hf_model://``, ``ngc://``. Each is dispatched via the existing
+    ``download_remote()`` function.
+
+    ``outputs`` is a list of container paths. Each is uploaded recursively
+    to ``s3://$S3_BUCKET_NAME/results/<job_id>/<basename>/`` after the
+    command completes. ``upload_excludes`` is a list of glob patterns
+    relative to each output dir.
+    """
+    inputs = inputs or {}
+    outputs = outputs or []
+    upload_excludes = upload_excludes or []
+
+    results_dir = f"/results/{job_id}"
+    os.makedirs(results_dir, exist_ok=True)
+
+    # 1. Download inputs by URI scheme
+    for container_path, uri in inputs.items():
+        if not uri:
+            continue
+        os.makedirs(os.path.dirname(container_path) or ".", exist_ok=True)
+        if mount_path:
+            local = _s3_to_lustre(uri, mount_path) if uri.startswith("s3://") else container_path
+            if os.path.exists(local):
+                logger.info("Already cached on mount: %s", local)
+                # Symlink mount path into the requested container path so
+                # the user's command sees the data where it expects it.
+                if local != container_path and not os.path.exists(container_path):
+                    os.symlink(local, container_path)
+                continue
+        logger.info("Downloading %s → %s", uri, container_path)
+        download_remote(uri, container_path)
+        if os.path.isfile(container_path) and _is_archive(container_path):
+            extract_archive(container_path, os.path.dirname(container_path))
+        elif os.path.isdir(container_path):
+            extract_archives_in_dir(container_path)
+
+    # 2. Run the command verbatim
+    logger.info("Running command: %s", command)
+    rc = subprocess.call(command, shell=True)
+    if rc != 0:
+        logger.error("Command failed with exit code %d", rc)
+        sys.exit(rc)
+
+    # 3. Upload outputs (passthrough only uploads when results_root resolves
+    # to S3 — mount/ephemeral paths are already where the user's command
+    # wrote them, so there's nothing to copy).
+    results_root, results_kind = _resolve_results_root(job_id)
+    uploaded = 0
+    if results_kind == "s3":
+        for path in outputs:
+            if not os.path.exists(path):
+                logger.info("Output path does not exist, skipping: %s", path)
+                continue
+            if os.path.isdir(path):
+                remote_dir = f"{results_root}/{os.path.basename(path.rstrip('/'))}"
+                upload_results(path, remote_dir, upload_excludes)
+                uploaded += 1
+            else:
+                remote_file = f"{results_root}/{os.path.basename(path)}"
+                with open(path, "rb") as src, fsspec.open(remote_file, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                logger.info("Uploaded: %s → %s", path, remote_file)
+                uploaded += 1
+    _log_outputs_summary(outputs, uploaded, results_root, results_kind)
+
+    logger.info("Job complete.")
+
+
+# ---------------------------------------------------------------------------
+# Public entrypoint builder
+# ---------------------------------------------------------------------------
+
+_DEFAULT_INSTALL_DEPS = "fsspec s3fs toml pandas pyyaml huggingface_hub"
+
+
+def _resolve_results_root(job_id: str) -> tuple[str, str]:
+    """Compute the upload destination prefix from container env vars.
+
+    Returns ``(results_root, kind)`` where ``kind`` is one of:
+      - ``"mount"``     — ``TAO_RESULTS_ROOT`` is set (SLURM Lustre, K8s
+                          PVC, Docker bind, Lepton NFS). No upload needed.
+      - ``"s3"``        — Falls back to ``s3://$S3_BUCKET_NAME/results/...``.
+                          Upload at end of run.
+      - ``"ephemeral"`` — Last resort: ``/results/<job_id>``, container-local.
+                          A loud end-of-run warning fires; outputs vanish on
+                          container exit.
+
+    Inputs and outputs aren't symmetric: input URIs come from the agent (data
+    they own), output destinations come from the platform (policy). Resolving
+    here, at runtime, means the agent doesn't thread ``job_id`` /
+    ``results_root`` through ``build_entrypoint`` — the SDK mints them and
+    injects via env, so ``Job.id`` matches the in-container paths.
+    """
+    prefix = os.environ.get("TAO_RESULTS_ROOT", "").rstrip("/")
+    if prefix:
+        return f"{prefix}/{job_id}", "mount"
+    bucket = os.environ.get("S3_BUCKET_NAME", "").strip()
+    if bucket:
+        return f"s3://{bucket}/results/{job_id}", "s3"
+    return f"/results/{job_id}", "ephemeral"
+
+
+def _log_outputs_summary(
+    output_keys, uploaded: int, results_root: str, kind: str,
+) -> None:
+    """End-of-run summary so silent zero-upload is impossible to miss.
+
+    The ephemeral case is the loudest — that's the misconfiguration class
+    that previously masqueraded as success.
+    """
+    if not output_keys:
+        return
+    if kind == "s3":
+        logger.info("Uploaded %d/%d declared output paths to %s",
+                    uploaded, len(output_keys), results_root)
+    elif kind == "mount":
+        logger.info("Outputs persisted on mount at %s. No upload needed.",
+                    results_root)
+    else:  # ephemeral
+        logger.warning(
+            "No persistence configured (TAO_RESULTS_ROOT and S3_BUCKET_NAME "
+            "both unset). Outputs at %s will NOT survive container exit. "
+            "Set S3_BUCKET_NAME or attach a /results mount on the next run.",
+            results_root,
+        )
+
+
+def _autofill_output_destinations(
+    specs: dict | None,
+    args_dict: dict | None,
+    outputs: dict | list | None,
+    results_root: str | None,
+) -> None:
+    """For each declared output whose value is not already a remote URI or
+    absolute local path, rewrite it to ``{results_root}/<safe_key>``.
+
+    No-op when ``results_root`` is ``None``; the caller (``run``/``run_args``)
+    raises shortly after when it walks the outputs.
+    """
+    if not outputs or not results_root:
+        return
+
+    output_keys = list(outputs.keys()) if isinstance(outputs, dict) else list(outputs)
+    target = specs if specs is not None else args_dict
+    if target is None:
+        return
+
+    root = results_root.rstrip("/")
+    for key in output_keys:
+        if specs is not None:
+            current = _get_nested(target, key)
+        else:
+            current = target.get(key)
+        already_real = isinstance(current, str) and (_is_remote(current) or current.startswith("/"))
+        if already_real:
+            continue
+        safe_key = key.replace(".", "_").replace("-", "_")
+        new_value = f"{root}/{safe_key}"
+        if specs is not None:
+            _set_nested(target, key, new_value)
+        else:
+            target[key] = new_value
+
+
+def build_entrypoint(
+    *,
+    command: str,
+    inputs: dict | None = None,
+    outputs: dict | list | None = None,
+    specs: dict | None = None,
+    args: dict | None = None,
+    config_format: str = "toml",
+    upload_excludes: list[str] | None = None,
+    mount_path: str | None = None,
+    flags: list[str] | None = None,
+) -> dict:
+    """Build a self-contained shell command that inlines this file (the
+    ``script_runner`` runtime) as a base64-encoded heredoc into the container,
+    then invokes it in the right mode.
+
+    Mode is **inferred** from what the agent passes:
+
+      - ``specs=...`` → ``config`` mode (spec file written, S3/HF/NGC URIs
+        downloaded, ``command`` runs with ``{config_path}`` substituted).
+      - ``args=...``  → ``args`` mode (CLI args dict substituted).
+      - neither       → ``passthrough`` mode (``inputs`` is path-keyed
+        ``{container_path: uri}``; ``outputs`` is a list of paths).
+
+    ``job_id`` and the output destination are resolved at runtime in the
+    container from env vars injected by the platform SDK
+    (``TAO_JOB_ID``, ``TAO_RESULTS_ROOT``, ``S3_BUCKET_NAME``). Agents don't
+    thread them through here.
+
+    Returns ``{"command": <full shell string>, "args_template": ""}``.
+    Container deps (``fsspec``, ``s3fs``, ``toml``, ``pandas``, ``pyyaml``,
+    ``huggingface_hub``) are pip-installed at the top of the command.
+    ``tao_sdk`` itself is NOT installed — this module is inlined.
+    """
+    if specs is not None and args is not None:
+        raise ValueError("Pass either `specs` or `args`, not both.")
+
+    if specs is not None:
+        mode = "config"
+        payload = json.dumps(specs)
+    elif args is not None:
+        mode = "args"
+        payload = json.dumps(args)
+    else:
+        mode = "passthrough"
+        payload = "{}"  # script_runner.main() requires --specs even in passthrough
+
+    runner_source = Path(__file__).read_text(encoding="utf-8")
+    runner_b64 = base64.b64encode(runner_source.encode("utf-8")).decode("ascii")
+
+    inputs_json = json.dumps(inputs or {})
+    outputs_json = json.dumps(
+        outputs if outputs is not None else ([] if mode == "passthrough" else {})
+    )
+    excludes_json = json.dumps(upload_excludes or [])
+    flags_json = json.dumps(flags or [])
+
+    cli = [
+        "python /tmp/_tao_runner.py",
+        f"--mode {mode}",
+        f"--specs {shlex.quote(payload)}",
+        f"--command {shlex.quote(command)}",
+        f"--inputs {shlex.quote(inputs_json)}",
+        f"--outputs {shlex.quote(outputs_json)}",
+        f"--upload-excludes {shlex.quote(excludes_json)}",
+    ]
+    if mode == "config":
+        cli.append(f"--config-format {shlex.quote(config_format)}")
+    if mount_path:
+        cli.append(f"--mount-path {shlex.quote(mount_path)}")
+    if flags:
+        cli.append(f"--flags {shlex.quote(flags_json)}")
+
+    # Base64 only contains [A-Za-z0-9+/=] which are all shell-safe, so the
+    # literal single-quote wrap is sufficient and clearer than shlex.quote.
+    parts = [
+        f"pip install {_DEFAULT_INSTALL_DEPS} >/dev/null 2>&1 || true",
+        f"echo '{runner_b64}' | base64 -d > /tmp/_tao_runner.py",
+        " ".join(cli),
+    ]
+    return {"command": "\n".join(parts), "args_template": ""}
+
+
 def main():
     parser = argparse.ArgumentParser(description="TAONext Script Runner")
-    parser.add_argument("--mode", default="config", choices=["config", "args"],
-                        help="config: write spec file; args: pass CLI args")
-    parser.add_argument("--specs", required=True, help="JSON specs/args string")
-    parser.add_argument("--job-id", required=True)
+    parser.add_argument("--mode", default="config",
+                        choices=["config", "args", "passthrough"],
+                        help="config: write spec file; args: pass CLI args; "
+                             "passthrough: download path-keyed inputs, run "
+                             "command, upload paths in outputs")
+    parser.add_argument("--specs", required=True, help="JSON specs/args string (use '{}' in passthrough)")
     parser.add_argument("--command", required=True, help="Command template")
     parser.add_argument("--inputs", required=True, help="JSON inputs declaration")
     parser.add_argument("--outputs", required=True, help="JSON outputs declaration")
@@ -914,10 +1216,16 @@ def main():
     parser.add_argument("--flags", default="[]", help="JSON list of flag names (store_true args)")
     args = parser.parse_args()
 
+    # job_id is injected by the platform SDK via env var (single source of truth
+    # — matches Job.id returned to the agent). Fall back to a UUID for the rare
+    # case where the runner is invoked without an SDK-managed env (e.g. manual
+    # smoke runs in a shell).
+    job_id = os.environ.get("TAO_JOB_ID") or str(uuid.uuid4())
+
     if args.mode == "args":
         run_args(
             args_dict=json.loads(args.specs),
-            job_id=args.job_id,
+            job_id=job_id,
             command=args.command,
             inputs=json.loads(args.inputs),
             outputs=json.loads(args.outputs),
@@ -925,10 +1233,19 @@ def main():
             mount_path=args.mount_path,
             flags=json.loads(args.flags),
         )
+    elif args.mode == "passthrough":
+        run_passthrough(
+            inputs=json.loads(args.inputs),
+            command=args.command,
+            outputs=json.loads(args.outputs),
+            job_id=job_id,
+            upload_excludes=json.loads(args.upload_excludes),
+            mount_path=args.mount_path,
+        )
     else:
         run(
             specs=json.loads(args.specs),
-            job_id=args.job_id,
+            job_id=job_id,
             command=args.command,
             inputs=json.loads(args.inputs),
             outputs=json.loads(args.outputs),
