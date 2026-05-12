@@ -620,6 +620,141 @@ class TestArchiveInRun:
         assert (tmp_path / "lustre" / "bucket" / "data" / "videos" / "a.txt").read_bytes() == b"hello"
 
 
+class TestOutputDestinationBranches:
+    """The fix for the cosmos-rl silent-skip bug: run() now has three
+    explicit branches for output spec values — remote URI (upload),
+    absolute local path (write directly, no upload), and unresolved
+    (raise loudly). Verifies the branch selection without running a
+    real command. ``os.makedirs`` is mocked because script_runner
+    hardcodes ``/results/<job_id>`` which is not writable on the
+    test host (read-only on macOS)."""
+
+    def _common_specs(self, output_dir_value):
+        return {"train": {"output_dir": output_dir_value, "epochs": 1}}
+
+    @patch("tao_sdk.script_runner.os.path.isdir", return_value=True)
+    @patch("tao_sdk.script_runner.os.makedirs")
+    @patch("tao_sdk.script_runner.subprocess.run")
+    @patch("tao_sdk.script_runner.upload_results")
+    @patch("tao_sdk.script_runner.open", create=True, new_callable=mock_open)
+    def test_remote_uri_rewrites_to_local_and_queues_upload(
+        self, _mock_open, mock_upload, mock_subprocess, _mock_mkdir, _mock_isdir,
+    ):
+        mock_subprocess.return_value = MagicMock(returncode=0)
+        specs = self._common_specs("s3://my-bucket/results/job-1/output")
+        run(
+            specs=specs, job_id="job-1",
+            command="echo {config_path}",
+            inputs={}, outputs={"train.output_dir": {"type": "folder"}},
+            config_format="json",  # stdlib, no toml import inside run()
+        )
+        # Spec rewritten to a local path under /results/<job>/...
+        assert specs["train"]["output_dir"].startswith("/results/job-1/")
+        # Upload was queued back to the original remote URI.
+        mock_upload.assert_called_once()
+        assert mock_upload.call_args[0][1] == "s3://my-bucket/results/job-1/output"
+
+    @patch("tao_sdk.script_runner.os.makedirs")
+    @patch("tao_sdk.script_runner.subprocess.run")
+    @patch("tao_sdk.script_runner.upload_results")
+    @patch("tao_sdk.script_runner.open", create=True, new_callable=mock_open)
+    def test_absolute_local_path_used_directly_no_upload(
+        self, _mock_open, mock_upload, mock_subprocess, mock_mkdir,
+    ):
+        """Lustre / K8s PVC / Docker bind mount case — script_runner uses
+        the absolute path directly and skips upload entirely."""
+        mock_subprocess.return_value = MagicMock(returncode=0)
+        lustre_path = "/lustre/fsw/tao/results/job-1/train_output_dir"
+        specs = self._common_specs(lustre_path)
+        run(
+            specs=specs, job_id="job-1",
+            command="echo {config_path}",
+            inputs={}, outputs={"train.output_dir": {"type": "folder"}},
+            config_format="json",
+        )
+        # Spec preserved as the absolute Lustre path.
+        assert specs["train"]["output_dir"] == lustre_path
+        # No upload — the platform's mount handles persistence.
+        mock_upload.assert_not_called()
+        # script_runner created the lustre dir so the model can write there.
+        mkdir_calls = [c.args[0] for c in mock_mkdir.call_args_list]
+        assert lustre_path in mkdir_calls
+
+    @patch("tao_sdk.script_runner.os.makedirs")
+    @patch("tao_sdk.script_runner.subprocess.run")
+    @patch("tao_sdk.script_runner.upload_results")
+    @patch("tao_sdk.script_runner.open", create=True, new_callable=mock_open)
+    def test_relative_default_autofills_to_s3_when_bucket_set(
+        self, _mock_open, mock_upload, mock_subprocess, _mock_mkdir, monkeypatch,
+    ):
+        """The cosmos-rl bug case under runtime resolution: relative ``output_dir``
+        gets auto-filled to ``s3://$S3_BUCKET_NAME/results/<job_id>/...`` and
+        upload happens at end of run."""
+        monkeypatch.setenv("S3_BUCKET_NAME", "my-bucket")
+        monkeypatch.delenv("TAO_RESULTS_ROOT", raising=False)
+        mock_subprocess.return_value = MagicMock(returncode=0)
+        specs = self._common_specs("output")  # the cosmos-rl bug shape
+        with patch("tao_sdk.script_runner.os.path.isdir", return_value=True):
+            run(
+                specs=specs, job_id="job-1",
+                command="echo {config_path}",
+                inputs={}, outputs={"train.output_dir": {"type": "folder"}},
+                config_format="json",
+            )
+        assert specs["train"]["output_dir"].startswith("/results/job-1/")
+        mock_upload.assert_called_once()
+        assert mock_upload.call_args[0][1] == "s3://my-bucket/results/job-1/train_output_dir"
+
+    @patch("tao_sdk.script_runner.os.makedirs")
+    @patch("tao_sdk.script_runner.subprocess.run")
+    @patch("tao_sdk.script_runner.upload_results")
+    @patch("tao_sdk.script_runner.open", create=True, new_callable=mock_open)
+    def test_relative_default_autofills_to_mount_when_results_root_set(
+        self, _mock_open, mock_upload, mock_subprocess, _mock_mkdir, monkeypatch,
+    ):
+        """SLURM/Lustre / K8s PVC / Docker bind: TAO_RESULTS_ROOT is set, so
+        the auto-fill targets the mount and no upload happens."""
+        monkeypatch.setenv("TAO_RESULTS_ROOT", "/lustre/fsw/tao/results")
+        mock_subprocess.return_value = MagicMock(returncode=0)
+        specs = self._common_specs("output")
+        run(
+            specs=specs, job_id="job-1",
+            command="echo {config_path}",
+            inputs={}, outputs={"train.output_dir": {"type": "folder"}},
+            config_format="json",
+        )
+        assert specs["train"]["output_dir"] == "/lustre/fsw/tao/results/job-1/train_output_dir"
+        mock_upload.assert_not_called()
+
+    @patch("tao_sdk.script_runner.os.makedirs")
+    @patch("tao_sdk.script_runner.subprocess.run")
+    @patch("tao_sdk.script_runner.upload_results")
+    @patch("tao_sdk.script_runner.open", create=True, new_callable=mock_open)
+    def test_relative_default_falls_back_to_ephemeral_when_nothing_set(
+        self, _mock_open, mock_upload, mock_subprocess, _mock_mkdir, monkeypatch, caplog,
+    ):
+        """No TAO_RESULTS_ROOT, no S3_BUCKET_NAME → container-local
+        ``/results/<job_id>/`` with a loud warning. Job proceeds (smoke / dev
+        runs work without env setup) but the warning makes the data loss
+        visible — replaces the original silent zero-upload bug."""
+        import logging
+        monkeypatch.delenv("TAO_RESULTS_ROOT", raising=False)
+        monkeypatch.delenv("S3_BUCKET_NAME", raising=False)
+        mock_subprocess.return_value = MagicMock(returncode=0)
+        specs = self._common_specs("output")
+        with caplog.at_level(logging.WARNING, logger="tao_sdk.script_runner"):
+            run(
+                specs=specs, job_id="job-1",
+                command="echo {config_path}",
+                inputs={}, outputs={"train.output_dir": {"type": "folder"}},
+                config_format="json",
+            )
+        assert specs["train"]["output_dir"] == "/results/job-1/train_output_dir"
+        mock_upload.assert_not_called()
+        # Loud end-of-run warning so silent-loss-via-ephemeral is impossible.
+        assert any("NOT survive" in r.message for r in caplog.records)
+
+
 class TestS3ToLustreMapping:
 
     def test_basic_mapping(self):

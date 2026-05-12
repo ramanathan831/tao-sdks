@@ -51,3 +51,32 @@ def test_sdk_init_raises_when_docker_missing(monkeypatch):
     with patch("tao_sdk.platforms.docker.handler.DockerHandler._import_docker", side_effect=ImportError("no docker")):
         with pytest.raises(CredentialError):
             DockerSDK()
+
+
+# ---------------------------------------------------------------------------
+# _results_root_prefix — what gets injected as TAO_RESULTS_ROOT
+# ---------------------------------------------------------------------------
+
+def test_docker_results_root_prefix_is_results_when_bind_mount_present():
+    """A /results bind mount signals 'I have local persistence' — prefix is
+    /results so the runner writes there directly, no cloud upload."""
+    from tao_sdk.platforms.docker.sdk import DockerSDK
+    sdk = object.__new__(DockerSDK)
+    mounts = [{"host_path": "/host/out", "container_path": "/results"}]
+    assert sdk._results_root_prefix(mounts=mounts) == "/results"
+
+
+def test_docker_results_root_prefix_is_none_without_mount():
+    """No /results bind mount → no TAO_RESULTS_ROOT injection. script_runner
+    falls back to S3 (if S3_BUCKET_NAME) or container-ephemeral with warning."""
+    from tao_sdk.platforms.docker.sdk import DockerSDK
+    sdk = object.__new__(DockerSDK)
+    assert sdk._results_root_prefix() is None
+
+
+def test_docker_results_root_prefix_ignores_other_mounts():
+    """Mounts at non-/results paths don't qualify."""
+    from tao_sdk.platforms.docker.sdk import DockerSDK
+    sdk = object.__new__(DockerSDK)
+    mounts = [{"host_path": "/host/data", "container_path": "/data"}]
+    assert sdk._results_root_prefix(mounts=mounts) is None

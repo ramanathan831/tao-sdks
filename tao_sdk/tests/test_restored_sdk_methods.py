@@ -95,3 +95,55 @@ def test_slurm_get_checkpoints_skips_lustre():
     sdk = SlurmSDK.__new__(SlurmSDK)
     sdk.get_job_results_dir = lambda job_id: "lustre:///lustre/fsw/.../results/job-1"
     assert sdk.get_checkpoints("job-1") == []
+
+
+# ---------------------------------------------------------------------------
+# _results_root_prefix — what gets injected as TAO_RESULTS_ROOT
+# ---------------------------------------------------------------------------
+
+def test_lepton_results_root_prefix_is_workspace_mount_when_attached():
+    """LeptonSDK prefers a Lustre/NFS mount over S3 — runner writes there
+    directly, no upload at end of run."""
+    from tao_sdk.platforms.lepton import LeptonSDK
+    sdk = LeptonSDK.__new__(LeptonSDK)
+    fake_handler = type("H", (), {})()
+    fake_handler.get_mount_objects = lambda: ("/mnt/my-volume", [object()])
+    sdk._handler = fake_handler
+    assert sdk._results_root_prefix() == "/mnt/my-volume/results"
+
+
+def test_lepton_results_root_prefix_is_none_without_mount():
+    """No mount → no TAO_RESULTS_ROOT. script_runner falls back to S3 (if
+    S3_BUCKET_NAME) or container-ephemeral with warning."""
+    from tao_sdk.platforms.lepton import LeptonSDK
+    sdk = LeptonSDK.__new__(LeptonSDK)
+    fake_handler = type("H", (), {})()
+    fake_handler.get_mount_objects = lambda: (None, None)
+    sdk._handler = fake_handler
+    assert sdk._results_root_prefix() is None
+
+
+def test_lepton_results_root_prefix_handles_mount_detection_failure():
+    """If get_mount_objects() raises (network blip), return None so the
+    runner falls back gracefully. Don't propagate — surfacing as a warning
+    beats failing job submission."""
+    from tao_sdk.platforms.lepton import LeptonSDK
+    sdk = LeptonSDK.__new__(LeptonSDK)
+    fake_handler = type("H", (), {})()
+    def boom(): raise RuntimeError("transient")
+    fake_handler.get_mount_objects = boom
+    sdk._handler = fake_handler
+    assert sdk._results_root_prefix() is None
+
+
+def test_brev_results_root_prefix_is_results_when_bind_mount_present():
+    from tao_sdk.platforms.brev import BrevSDK
+    sdk = BrevSDK.__new__(BrevSDK)
+    mounts = [{"host_path": "/host/out", "container_path": "/results"}]
+    assert sdk._results_root_prefix(mounts=mounts) == "/results"
+
+
+def test_brev_results_root_prefix_is_none_without_mount():
+    from tao_sdk.platforms.brev import BrevSDK
+    sdk = BrevSDK.__new__(BrevSDK)
+    assert sdk._results_root_prefix() is None

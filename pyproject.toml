@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nvidia-tao-sdk"
-version = "0.3.0"
+version = "0.4.0"
 description = "NVIDIA TAO Execution SDK — agentic fine-tuning interface for GPU training. Single wheel; platform support is pulled in via extras."
 requires-python = ">=3.10"
 dependencies = [
