@@ -663,7 +663,7 @@ class SlurmHandler(BaseHandler):
         ntasks_per_node = 1
 
         script_lines = [
-            "#!/bin/bash -x",
+            "#!/bin/bash",
             f"#SBATCH --nodes={num_nodes}",
             f"#SBATCH --ntasks-per-node={ntasks_per_node}",
         ]
@@ -714,10 +714,13 @@ class SlurmHandler(BaseHandler):
             "",
         ])
 
+        if docker_env_vars:
+            script_lines.append("{ set +x; } 2>/dev/null  # don't echo credential exports")
         for key, value in docker_env_vars.items():
             safe_value = str(value).replace("'", "'\"'\"'")
             script_lines.append(f"export {key}='{safe_value}'")
         if docker_env_vars:
+            script_lines.append("set -x  # re-enable trace after credential exports")
             script_lines.append("")
 
         if is_multi_node:
