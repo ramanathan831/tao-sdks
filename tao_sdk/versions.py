@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 """Resolve TAO container image and wheel version references against ``versions.yaml``.
 
 The skill bank declares its canonical image and wheel registry in a single file

@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 """Lepton platform support — DGX Cloud managed GPU compute.
 
 Exposes both the low-level ``LeptonHandler`` (used by the SDK internally and

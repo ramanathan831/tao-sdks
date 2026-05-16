@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 """Brev platform support — instance-based GPU compute via the brev CLI.
 
 Exposes both the low-level ``BrevHandler`` (used by the SDK internally and

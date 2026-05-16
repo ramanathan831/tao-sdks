@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 """Brev execution handler for TAO SDK.
 
 Runs jobs on Brev GPU instances via the ``brev`` CLI. The handler is

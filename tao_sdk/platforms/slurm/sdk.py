@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 """SLURM platform SDK for TAO.
 
 Submits and monitors GPU training jobs on a remote SLURM cluster via SSH.
