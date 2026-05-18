@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 """Kubernetes platform SDK for TAO.
 
 Submits and monitors GPU training jobs as Kubernetes ``Jobs`` (single-pod) on

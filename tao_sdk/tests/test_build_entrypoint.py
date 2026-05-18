@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 """Tests for ``tao_sdk.script_runner.build_entrypoint``.
 
 Covers mode inference, argparse-CLI construction, base64 heredoc round-trip,

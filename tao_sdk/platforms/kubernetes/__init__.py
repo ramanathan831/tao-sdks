@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 """Kubernetes platform support — runs jobs as single-pod k8s Jobs.
 
 Exposes both the low-level ``KubernetesHandler`` (used by the SDK internally
