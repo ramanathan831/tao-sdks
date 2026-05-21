@@ -127,6 +127,7 @@ class DockerHandler(BaseHandler):
         num_nodes: int = 1,
         entrypoint: dict | None = None,
         mounts: list | None = None,
+        shm_size: int | str | None = None,
         **kwargs,
     ) -> dict:
         """Create a local Docker container for an SDK job."""
@@ -169,7 +170,6 @@ class DockerHandler(BaseHandler):
             "command": command,
             "name": container_name,
             "network": self.docker_network,
-            "tmpfs": {"/dev/shm": ""},
             "detach": True,
             "auto_remove": self.auto_remove,
             "environment": env,
@@ -182,6 +182,10 @@ class DockerHandler(BaseHandler):
                 "tao-sdk-action": action or "",
             },
         }
+        if shm_size is not None:
+            run_kwargs["shm_size"] = shm_size
+        else:
+            run_kwargs["tmpfs"] = {"/dev/shm": ""}
         self._add_gpu_run_kwargs(run_kwargs, env, num_gpus)
 
         logger.info("Starting Docker container %s with image %s", container_name, image)
@@ -623,8 +627,11 @@ class DockerHandler(BaseHandler):
 
     @staticmethod
     def _resolve_num_gpus(resource_shape: str | None, kwargs: dict) -> int:
-        if kwargs.get("num_gpus") is not None:
-            return int(kwargs["num_gpus"])
+        value = kwargs.get("num_gpus")
+        if value is None:
+            value = kwargs.get("num_gpu")
+        if value is not None:
+            return int(value)
         if not resource_shape:
             return 1
         match = re.search(r"(?:^|[.:-])(\d+)$", str(resource_shape))
