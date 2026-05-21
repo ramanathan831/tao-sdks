@@ -99,6 +99,7 @@ class DockerSDK:
         hooks: dict | None = None,
         # Docker-specific:
         mounts: list | None = None,
+        shm_size: int | str | None = None,
     ) -> Job:
         """Submit a job to the local Docker daemon.
 
@@ -116,6 +117,9 @@ class DockerSDK:
                 auto-injected from os.environ).
             hooks: Callbacks: on_complete, on_error, on_epoch_milestone.
             mounts: Extra bind mounts (list of {host_path, container_path}).
+            shm_size: ``--shm-size`` value (e.g. ``"8g"`` or bytes as int). When
+                unset, Docker's default tmpfs on ``/dev/shm`` is used, which is
+                too small for most TAO PyTorch DataLoader workloads.
         """
         job_id = str(uuid.uuid4())
 
@@ -161,9 +165,10 @@ class DockerSDK:
             specs={},
             job_id=job_id,
             docker_env_vars=container_env,
-            num_gpu=gpu_count,
+            num_gpus=gpu_count,
             entrypoint=entrypoint,
             mounts=mounts,
+            shm_size=shm_size,
         )
 
         backend_job_id = self._handler.get_job_name(job_id)
