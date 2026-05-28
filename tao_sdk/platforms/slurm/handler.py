@@ -207,7 +207,7 @@ class SlurmHandler(BaseHandler):
         preferred_node_group: str | None = None,
         preference: list[str] | None = None,
     ) -> tuple[str | None, str | None]:
-        """Represent CPU-only requests without forcing Lepton shape semantics."""
+        """Represent CPU-only requests without forcing cloud-shape semantics."""
         return "gpu.0", preferred_node_group
 
     def get_mount_objects(
@@ -1464,7 +1464,7 @@ class SlurmHandler(BaseHandler):
         return metadata
 
     def _discover_job_metadata(self, job_id: str) -> dict[str, Any] | None:
-        """Discover a SLURM job by backend job name, like Lepton's API lookup."""
+        """Discover a SLURM job by backend job name via squeue/sacct lookup."""
         job_name = self.get_job_name(job_id)
         discovered = self._find_slurm_job_by_name(job_name)
         if not discovered:

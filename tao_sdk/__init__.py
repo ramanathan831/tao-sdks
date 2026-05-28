@@ -5,14 +5,14 @@
 
 Usage::
 
-    from tao_sdk.platforms.lepton import LeptonSDK    # DGX Cloud
     from tao_sdk.platforms.brev import BrevSDK         # Brev instances
+    from tao_sdk.platforms.slurm import SlurmSDK       # SLURM clusters
 
-    sdk = LeptonSDK()
+    sdk = BrevSDK()
     job = sdk.create_job(image='...', command='...', gpu_count=8)
 
 The platform SDKs live under ``tao_sdk.platforms.<name>``. Each platform
-package also exports its low-level handler (e.g., ``LeptonHandler``) for code
+package also exports its low-level handler (e.g., ``BrevHandler``) for code
 that needs direct API access.
 """
 

@@ -1021,7 +1021,7 @@ def _resolve_results_root(job_id: str) -> tuple[str, str]:
 
     Returns ``(results_root, kind)`` where ``kind`` is one of:
       - ``"mount"``     — ``TAO_RESULTS_ROOT`` is set (SLURM Lustre, K8s
-                          PVC, Docker bind, Lepton NFS). No upload needed.
+                          PVC, Docker bind). No upload needed.
       - ``"s3"``        — Falls back to ``s3://$S3_BUCKET_NAME/results/...``.
                           Upload at end of run.
       - ``"ephemeral"`` — Last resort: ``/results/<job_id>``, container-local.

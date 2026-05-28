@@ -48,8 +48,7 @@ class KubernetesSDK:
         - NGC_KEY (for nvcr.io image pulls), HF_TOKEN (passed to containers)
         - S3_BUCKET_NAME, ACCESS_KEY, SECRET_KEY, S3_ENDPOINT_URL (for S3 I/O)
 
-    Single-pod jobs only. For multi-node, use Lepton or extend with Volcano /
-    MPI Operator.
+    Single-pod jobs only. For multi-node, extend with Volcano / MPI Operator.
     """
 
     def __init__(

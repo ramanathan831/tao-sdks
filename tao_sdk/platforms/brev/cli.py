@@ -20,10 +20,9 @@ class BrevCLI:
     and timeout management for long-running commands.
 
     If ``api_token`` is provided, the CLI auto-authenticates via
-    ``brev login --token`` on first use (headless mode). This is
-    the equivalent of Lepton's LEPTON_AUTH_TOKEN — get it once
-    from the Brev console and set it as ``BREV_API_TOKEN`` in your
-    environment (e.g., ``~/.config/tao/.env``).
+    ``brev login --token`` on first use (headless mode). Get the
+    token once from the Brev console and set it as ``BREV_API_TOKEN``
+    in your environment (e.g., ``~/.config/tao/.env``).
     """
 
     def __init__(self, api_token: str = "", timeout: int = 120):

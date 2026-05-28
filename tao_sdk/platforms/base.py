@@ -3,7 +3,7 @@
 
 """Base execution handler protocol for TAO SDK.
 
-Defines the interface that all execution handlers (Lepton, Brev, Docker,
+Defines the interface that all execution handlers (Brev, Docker, SLURM,
 Kubernetes) must implement. The SDK interacts with handlers exclusively
 through this interface.
 """
@@ -17,8 +17,8 @@ from typing import Protocol, runtime_checkable
 class ExecutionHandler(Protocol):
     """Protocol for execution handlers.
 
-    Each handler manages job lifecycle on a specific backend (Lepton, Brev,
-    Docker, Kubernetes). The SDK calls these methods without knowing which
+    Each handler manages job lifecycle on a specific backend (Brev, Docker,
+    SLURM, Kubernetes). The SDK calls these methods without knowing which
     backend is in use.
     """
 

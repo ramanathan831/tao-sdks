@@ -238,7 +238,7 @@ class TestMigration:
                     "network_arch": "clip",
                     "action": "train",
                     "workspace_id": "ws-1",
-                    "backend_type": "lepton",
+                    "backend_type": "brev",
                     "status": "Running",
                     "backend_job_id": "tao-job-j-1",
                     "created_at": "2026-03-25T00:00:00+00:00",
@@ -345,7 +345,7 @@ class TestMigrateColumns:
                 network_arch TEXT NOT NULL,
                 action TEXT NOT NULL,
                 workspace_id TEXT NOT NULL,
-                backend_type TEXT DEFAULT 'lepton',
+                backend_type TEXT DEFAULT 'brev',
                 backend_job_id TEXT DEFAULT '',
                 status TEXT DEFAULT 'Pending',
                 parent_job_id TEXT,
@@ -369,7 +369,7 @@ class TestMigrateColumns:
         """)
         conn.execute(
             "INSERT INTO jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
-            ("old-j", "clip", "train", "ws-1", "lepton", "", "Complete",
+            ("old-j", "clip", "train", "ws-1", "brev", "", "Complete",
              None, "", "{}", "s3://b/r/old-j", "", "",
              "2026-01-01T00:00:00", "2026-01-01T00:00:00"),
         )
