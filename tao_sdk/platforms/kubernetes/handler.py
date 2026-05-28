@@ -9,7 +9,7 @@ case) or in-cluster service account (when running inside a pod).
 
 The handler is single-pod only — multi-node distributed training would
 require Volcano, the MPI Operator, or the Kubeflow PyTorch operator and
-is out of scope. For multi-node, use Lepton or extend later.
+is out of scope. For multi-node, extend later.
 """
 
 from __future__ import annotations
@@ -570,7 +570,7 @@ class KubernetesHandler(BaseHandler):
         }
 
     def get_job_replicas(self, job_id: str) -> list[dict]:
-        """Pod-level diagnostics for stuck-Pending Jobs (parallels Lepton)."""
+        """Pod-level diagnostics for stuck-Pending Jobs."""
         info = self._jobs.get(job_id)
         if not info:
             return []

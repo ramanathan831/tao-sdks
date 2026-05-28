@@ -3,7 +3,7 @@
 
 """Common interface for platform SDKs.
 
-Each platform (Lepton, Brev) implements this protocol. The agent calls
+Each platform (Brev, Docker, SLURM, Kubernetes) implements this protocol. The agent calls
 create_job() with platform-agnostic params (image, command, gpu_count,
 inputs, outputs). Platform-specific params go in **kwargs.
 """
@@ -42,8 +42,7 @@ class PlatformSDK(Protocol):
                 command runs. Dict of {container_path: s3_uri}.
             outputs: Container paths to upload to S3 after the command
                 completes. List of container paths.
-            **kwargs: Platform-specific params (e.g., dedicated_node_group
-                for Lepton, instance_id for Brev).
+            **kwargs: Platform-specific params (e.g., instance_id for Brev).
 
         Returns:
             Job object with .id and .results_dir.

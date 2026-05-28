@@ -4,7 +4,7 @@
 """Local Docker execution handler for TAO SDK.
 
 This handler mirrors the Docker lifecycle shape from TAO Core's local Docker
-backend while following the SDK handler principles used by Lepton/Brev:
+backend while following the SDK handler principles used by Brev:
 
 * Standalone SDK module with no TAO Core imports or MongoDB dependency.
 * Lazily constructed from SDK credentials/environment.

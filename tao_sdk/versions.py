@@ -120,7 +120,7 @@ def resolve_image(key: str, manifest: dict[str, Any] | None = None) -> str:
 
 
 def resolve_wheel(key: str, manifest: dict[str, Any] | None = None) -> str:
-    """Resolve ``tao_sdk_lepton`` to its wheel spec from the manifest's ``wheels`` tree."""
+    """Resolve ``tao_sdk_brev`` to its wheel spec from the manifest's ``wheels`` tree."""
     return _resolve(key, manifest, "wheels")
 
 
