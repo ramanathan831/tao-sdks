@@ -90,6 +90,8 @@ class BrevSDK:
         # Brev-specific:
         instance_id: str | None = None,
         gpu_type: str | None = None,
+        cloud_cred_id: str | None = None,
+        workspace_group_id: str | None = None,
     ) -> Job:
         """Submit a job to a Brev GPU instance.
 
@@ -107,6 +109,12 @@ class BrevSDK:
                 auto-injected from os.environ).
             instance_id: Reuse an existing Brev instance. If None, creates new.
             gpu_type: GPU type for new instance (e.g., 'A100', 'L40S').
+            cloud_cred_id: Brev cloud credential ID for instance placement.
+                Required on multi-credential accounts. Discover via
+                `brev orgs --json`.
+            workspace_group_id: Brev workspace group ID for instance placement.
+                Required on multi-workspace accounts. Discover via
+                `brev ls --json`.
         """
         job_id = str(uuid.uuid4())
 
@@ -169,6 +177,8 @@ class BrevSDK:
             entrypoint=entrypoint,
             instance_id=instance_id or "",
             gpu_type=gpu_type or "",
+            cloud_cred_id=cloud_cred_id or "",
+            workspace_group_id=workspace_group_id or "",
         )
 
         backend_job_id = self._handler.get_job_name(job_id)
