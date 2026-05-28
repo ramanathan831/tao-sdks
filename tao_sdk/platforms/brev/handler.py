@@ -29,6 +29,10 @@ logger = logging.getLogger(__name__)
 # Job log file path on the remote instance (per job_id)
 _LOG_PATH_TEMPLATE = "/tmp/tao-job-{job_id}.log"
 
+# Cold-start first-exec timeout: covers SSH bring-up + container pull.
+# The previous default (30s) truncated valid startup as `exec failed`.
+_FIRST_EXEC_TIMEOUT = 600
+
 
 class BrevHandler(BaseHandler):
     """Execution handler for Brev GPU instances.
@@ -86,19 +90,34 @@ class BrevHandler(BaseHandler):
         """
         instance_id = kwargs.get("instance_id", "")
         gpu_type = kwargs.get("gpu_type", "")
+        cloud_cred_id = kwargs.get("cloud_cred_id", "")
+        workspace_group_id = kwargs.get("workspace_group_id", "")
+        first_exec = False
 
         # Resolve instance: reuse existing or create new
         if instance_id:
             instance = self._cli.get_instance(instance_id)
             if not instance:
                 logger.info("Instance '%s' not found, creating...", instance_id)
-                self._cli.create_instance(instance_id, gpu_type=gpu_type)
+                self._cli.create_instance(
+                    instance_id,
+                    gpu_type=gpu_type,
+                    cloud_cred_id=cloud_cred_id or None,
+                    workspace_group_id=workspace_group_id or None,
+                )
                 self._wait_for_instance(instance_id)
+                first_exec = True
         else:
             # Generate a name from the job_id
             instance_id = f"tao-{job_id[:8]}"
-            self._cli.create_instance(instance_id, gpu_type=gpu_type)
+            self._cli.create_instance(
+                instance_id,
+                gpu_type=gpu_type,
+                cloud_cred_id=cloud_cred_id or None,
+                workspace_group_id=workspace_group_id or None,
+            )
             self._wait_for_instance(instance_id)
+            first_exec = True
 
         self._job_instances[job_id] = instance_id
 
@@ -134,7 +153,10 @@ class BrevHandler(BaseHandler):
             f"({command}) > {log_path} 2>&1 & echo $!"
         )
 
-        result = self._cli.exec(instance_id, full_cmd, timeout=30)
+        # Cold-start path: allow time for sshd + container pull on the
+        # newly created instance. Reused instances use the normal timeout.
+        exec_timeout = _FIRST_EXEC_TIMEOUT if first_exec else 30
+        result = self._cli.exec(instance_id, full_cmd, timeout=exec_timeout)
         pid = result.stdout.strip()
 
         logger.info(
@@ -279,19 +301,34 @@ class BrevHandler(BaseHandler):
     # ------------------------------------------------------------------
 
     def _wait_for_instance(self, instance_id: str, timeout: int = 300):
-        """Wait for a Brev instance to reach RUNNING state."""
+        """Wait for a Brev instance to reach RUNNING state AND be exec-ready.
+
+        Two-stage wait:
+          1. Poll status until RUNNING/READY.
+          2. Probe `brev exec ... -- true` until it succeeds — status flips
+             well before sshd/hostname resolution is ready, so a status-only
+             wait surfaces as `hostname not resolvable` / `Connection refused`
+             on the first real exec.
+        """
         import time
         deadline = time.time() + timeout
+        status_ok = False
         while time.time() < deadline:
             inst = self._cli.get_instance(instance_id)
             if inst and inst.get("status", "").lower() in ("running", "ready"):
-                logger.info("Instance '%s' is ready", instance_id)
-                return
+                logger.info("Instance '%s' reached RUNNING", instance_id)
+                status_ok = True
+                break
             time.sleep(10)
-        raise BrevCLIError(
-            f"Instance '{instance_id}' did not reach RUNNING state "
-            f"within {timeout}s"
-        )
+        if not status_ok:
+            raise BrevCLIError(
+                f"Instance '{instance_id}' did not reach RUNNING state "
+                f"within {timeout}s"
+            )
+        # Bound the exec-readiness probe by whatever wall-clock budget remains
+        # (with a 60s floor for very tight timeouts).
+        remaining = max(int(deadline - time.time()), 60)
+        self._cli.wait_for_exec_ready(instance_id, timeout=remaining)
 
 
 def _shell_quote(s: str) -> str:
