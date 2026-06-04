@@ -27,7 +27,17 @@ import sys
 import uuid
 from pathlib import Path
 
-import fsspec
+try:
+    import fsspec
+except ImportError:
+    # fsspec is a container-runtime dependency (installed via _DEFAULT_INSTALL_DEPS
+    # inside the job container, where this module is inlined via heredoc). It is
+    # deliberately not an SDK dependency: the SDK process only calls
+    # build_entrypoint, which never touches fsspec. Bind the name so the module
+    # imports in environments without fsspec (dev, CI, downstream like tao-automl).
+    # The in-container runtime helpers that use it will fail clearly if it is
+    # genuinely absent at runtime.
+    fsspec = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
