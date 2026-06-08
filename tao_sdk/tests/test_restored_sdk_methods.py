@@ -71,12 +71,24 @@ def test_get_checkpoints_handles_listing_failure():
     assert sdk.get_checkpoints("job-1") == []
 
 
-def test_slurm_get_checkpoints_skips_lustre():
-    """SLURM's get_checkpoints returns [] for lustre:// (no listing impl yet)."""
+def test_slurm_get_checkpoints_lists_lustre_via_handler():
+    """SLURM's get_checkpoints can list Lustre result dirs through SSH."""
     from tao_sdk.platforms.slurm import SlurmSDK
     sdk = SlurmSDK.__new__(SlurmSDK)
     sdk.get_job_results_dir = lambda job_id: "lustre:///lustre/fsw/.../results/job-1"
-    assert sdk.get_checkpoints("job-1") == []
+
+    class Handler:
+        def list_remote_files(self, path):
+            assert path == "lustre:///lustre/fsw/.../results/job-1"
+            return [
+                "/lustre/fsw/.../results/job-1/results_dir/train/model.pth",
+                "/lustre/fsw/.../results/job-1/results_dir/train/status.json",
+            ]
+
+    sdk._handler = Handler()
+    assert sdk.get_checkpoints("job-1") == [
+        "/lustre/fsw/.../results/job-1/results_dir/train/model.pth"
+    ]
 
 
 # ---------------------------------------------------------------------------

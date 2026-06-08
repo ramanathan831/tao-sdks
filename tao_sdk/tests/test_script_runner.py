@@ -64,6 +64,43 @@ class TestHelpers:
         _set_nested(d, "x", 2)
         assert d["x"] == 2
 
+    def test_torchrun_wrapper_wraps_plain_command(self, monkeypatch):
+        from tao_sdk import script_runner
+
+        monkeypatch.setenv("TAO_TORCHRUN_NPROC_PER_NODE", "8")
+
+        assert script_runner._torchrun_wrapped_command("dino train -e spec.yaml") == (
+            "torchrun --standalone --nnodes=1 --nproc_per_node=8 --no-python "
+            "dino train -e spec.yaml"
+        )
+
+    def test_torchrun_wrapper_keeps_python_script_mode(self, monkeypatch):
+        from tao_sdk import script_runner
+
+        monkeypatch.setenv("TAO_TORCHRUN_NPROC_PER_NODE", "8")
+
+        assert script_runner._torchrun_wrapped_command("python train.py --x 1") == (
+            "torchrun --standalone --nnodes=1 --nproc_per_node=8 "
+            "python train.py --x 1"
+        )
+
+    def test_torchrun_wrapper_leaves_existing_torchrun(self, monkeypatch):
+        from tao_sdk import script_runner
+
+        monkeypatch.setenv("TAO_TORCHRUN_NPROC_PER_NODE", "8")
+
+        command = "torchrun --nproc_per_node=8 train.py"
+        assert script_runner._torchrun_wrapped_command(command) == command
+
+    def test_torchrun_wrapper_can_be_disabled(self, monkeypatch):
+        from tao_sdk import script_runner
+
+        monkeypatch.setenv("TAO_TORCHRUN_NPROC_PER_NODE", "8")
+        monkeypatch.setenv("TAO_DISABLE_TORCHRUN_WRAPPER", "1")
+
+        command = "rtdetr train -e spec.yaml"
+        assert script_runner._torchrun_wrapped_command(command) == command
+
 
 class TestDownloadFile:
 
@@ -571,6 +608,55 @@ class TestMountMode:
         dest = mock_dl.call_args[0][1]
         assert dest.startswith("/results/test-local/inputs/")
         assert "lustre" not in dest
+
+    @patch("os.makedirs")
+    @patch("os.path.isdir", return_value=True)
+    @patch("os.path.exists", return_value=True)
+    @patch("os.listdir", return_value=["weights.pth"])
+    @patch("os.walk")
+    @patch("tao_sdk.script_runner.subprocess")
+    @patch("tao_sdk.script_runner.download_remote")
+    @patch("tao_sdk.script_runner.download_file")
+    @patch("builtins.open", mock_open(read_data="{}"))
+    def test_ngc_declared_input_uses_ptm_resolver(
+        self,
+        mock_dl,
+        mock_download_remote,
+        mock_sub,
+        mock_walk,
+        mock_listdir,
+        mock_exists,
+        mock_isdir,
+        mock_makedirs,
+    ):
+        """NGC/HF PTM URIs are not normal fsspec inputs."""
+        mock_sub.run.return_value = MagicMock(returncode=0)
+        mock_walk.return_value = [
+            ("/results/test-ngc/ptm/model_pretrained_backbone_path", [], ["weights.pth"])
+        ]
+
+        specs = {
+            "model": {
+                "pretrained_backbone_path": "ngc://nvidia/tao/pretrained:weights",
+            },
+        }
+        inputs = {
+            "model.pretrained_backbone_path": {"type": "file", "optional": True},
+        }
+
+        run(
+            specs=specs,
+            job_id="test-ngc",
+            command="echo {config_path}",
+            inputs=inputs,
+            outputs={},
+            config_format="json",
+            mount_path=None,
+        )
+
+        mock_dl.assert_not_called()
+        mock_download_remote.assert_called_once()
+        assert specs["model"]["pretrained_backbone_path"].endswith("/weights.pth")
 
     @patch("os.makedirs")
     @patch("tao_sdk.script_runner.subprocess")

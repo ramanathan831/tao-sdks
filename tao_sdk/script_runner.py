@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
+import fcntl
 import fnmatch
 import json
 import logging
@@ -31,6 +33,73 @@ import fsspec
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
+
+@contextlib.contextmanager
+def _exclusive_file_lock(path: str):
+    """Serialize shared setup across multi-task SLURM launches."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        locked = False
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            locked = True
+        except (OSError, TypeError, ValueError):
+            # Unit tests often mock open() with file objects that do not expose
+            # a real file descriptor. In production this remains a real lock.
+            locked = False
+        try:
+            yield
+        finally:
+            if locked:
+                fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def _distributed_rank_suffix() -> str:
+    rank = os.environ.get("SLURM_PROCID") or os.environ.get("PMI_RANK") or ""
+    return f".rank{rank}" if rank else ""
+
+
+def _torchrun_wrapped_command(command: str) -> str:
+    """Optionally run the model command under torchrun.
+
+    The SDK uses this for single-node multi-GPU SLURM jobs: the script runner
+    should perform setup once, then launch the actual trainer as N local worker
+    processes. If a skill already uses torchrun, leave it alone.
+    """
+    disable = os.environ.get("TAO_DISABLE_TORCHRUN_WRAPPER", "").strip().lower()
+    if disable in {"1", "true", "yes", "on"}:
+        return command
+
+    nproc = os.environ.get("TAO_TORCHRUN_NPROC_PER_NODE", "").strip()
+    try:
+        nproc_int = int(nproc)
+    except (TypeError, ValueError):
+        return command
+    if nproc_int <= 1:
+        return command
+
+    stripped = command.lstrip()
+    torchrun_prefixes = (
+        "torchrun ",
+        "python -m torch.distributed.run ",
+        "python3 -m torch.distributed.run ",
+    )
+    if stripped.startswith(torchrun_prefixes):
+        return command
+    try:
+        first_token = shlex.split(stripped)[0]
+    except (IndexError, ValueError):
+        first_token = ""
+    first_basename = os.path.basename(first_token)
+    no_python = first_basename not in {"python", "python3"} and not stripped.startswith(
+        ("python -m ", "python3 -m ")
+    )
+    no_python_arg = " --no-python" if no_python else ""
+    return (
+        "torchrun --standalone --nnodes=1 "
+        f"--nproc_per_node={nproc_int}{no_python_arg} {command}"
+    )
 
 
 def _is_remote(path: str) -> bool:
@@ -631,6 +700,10 @@ def run(specs: dict, job_id: str, command: str, inputs: dict,
             continue
         if not remote_path or not _is_remote(remote_path):
             continue
+        if isinstance(remote_path, str) and (_is_ngc(remote_path) or _is_hf(remote_path)):
+            # NGC/HuggingFace model artifacts are resolved in phase 1.5 so the
+            # PTM-specific file selection logic can choose the actual checkpoint.
+            continue
 
         # Auto-detect file vs folder from the actual remote path
         try:
@@ -772,10 +845,14 @@ def run(specs: dict, job_id: str, command: str, inputs: dict,
     # Scan all spec values for ngc:// or hf_model:// URIs and download them
     # to local paths inside the container. This mirrors TAO Core's
     # download_files_from_spec() behavior.
-    _download_ptm_from_specs(specs, results_dir)
+    with _exclusive_file_lock(os.path.join(results_dir, ".ptm_download.lock")):
+        _download_ptm_from_specs(specs, results_dir)
 
     # Phase 2: Write config file
-    config_path = os.path.join(results_dir, f"spec.{config_format}")
+    config_path = os.path.join(
+        results_dir,
+        f"spec{_distributed_rank_suffix()}.{config_format}",
+    )
     if config_format == "toml":
         import toml
         with open(config_path, "w") as f:
@@ -790,7 +867,7 @@ def run(specs: dict, job_id: str, command: str, inputs: dict,
     logger.info("Config written: %s", config_path)
 
     # Phase 3: Run command
-    resolved_command = command.format(config_path=config_path)
+    resolved_command = _torchrun_wrapped_command(command.format(config_path=config_path))
     logger.info("Running: %s", resolved_command)
     result = subprocess.run(resolved_command, shell=True)
     if result.returncode != 0:
@@ -809,6 +886,7 @@ def run(specs: dict, job_id: str, command: str, inputs: dict,
             logger.info("Uploaded: %s", remote_path)
             uploaded += 1
     _log_outputs_summary(output_keys, uploaded, results_root, results_kind)
+    _write_job_completion_marker(job_id)
 
     logger.info("Job complete.")
 
@@ -994,6 +1072,7 @@ def run_args(args_dict: dict, job_id: str, command: str, inputs: dict,
             logger.info("Uploaded: %s → %s", local_path, remote_path)
             uploaded += 1
     _log_outputs_summary(output_keys_args, uploaded, results_root, results_kind)
+    _write_job_completion_marker(job_id)
 
     logger.info("Job complete.")
 
@@ -1070,6 +1149,7 @@ def run_passthrough(inputs: dict | None, command: str, outputs: list | None,
                 logger.info("Uploaded: %s → %s", path, remote_file)
                 uploaded += 1
     _log_outputs_summary(outputs, uploaded, results_root, results_kind)
+    _write_job_completion_marker(job_id)
 
     logger.info("Job complete.")
 
@@ -1131,6 +1211,25 @@ def _log_outputs_summary(
             "Set S3_BUCKET_NAME or attach a /results mount on the next run.",
             results_root,
         )
+
+
+def _write_job_completion_marker(job_id: str) -> None:
+    results_root, kind = _resolve_results_root(job_id)
+    if kind not in {"mount", "ephemeral"}:
+        return
+    try:
+        os.makedirs(results_root, exist_ok=True)
+        marker_path = os.path.join(results_root, "_tao_job_complete")
+        payload = {
+            "job_id": job_id,
+            "status": "success",
+            "pid": os.getpid(),
+        }
+        with open(marker_path, "w") as f:
+            json.dump(payload, f)
+        logger.info("Completion marker written: %s", marker_path)
+    except Exception as exc:
+        logger.warning("Could not write completion marker: %s", exc)
 
 
 def _autofill_output_destinations(
@@ -1228,7 +1327,7 @@ def build_entrypoint(
     flags_json = json.dumps(flags or [])
 
     cli = [
-        "python /tmp/_tao_runner.py",
+        'python "$TAO_RUNNER_PATH"',
         f"--mode {mode}",
         f"--specs {shlex.quote(payload)}",
         f"--command {shlex.quote(command)}",
@@ -1247,7 +1346,8 @@ def build_entrypoint(
     # literal single-quote wrap is sufficient and clearer than shlex.quote.
     parts = [
         f"pip install {_DEFAULT_INSTALL_DEPS} >/dev/null 2>&1 || true",
-        f"echo '{runner_b64}' | base64 -d > /tmp/_tao_runner.py",
+        'TAO_RUNNER_PATH="/tmp/_tao_runner_${SLURM_PROCID:-${PMI_RANK:-$$}}.py"',
+        f"echo '{runner_b64}' | base64 -d > \"$TAO_RUNNER_PATH\"",
         " ".join(cli),
     ]
     return {"command": "\n".join(parts), "args_template": ""}

@@ -25,6 +25,7 @@ import os
 import pwd
 import re
 import shlex
+import socket
 import subprocess
 import tempfile
 import time
@@ -38,8 +39,12 @@ from tao_sdk.platforms.base import BaseHandler
 
 logger = logging.getLogger(__name__)
 
-TIMEOUT_SECONDS = 5 * 60
+TIMEOUT_SECONDS = int(os.environ.get("SLURM_SSH_TIMEOUT_SECONDS", "60"))
+SBATCH_TIMEOUT_SECONDS = int(os.environ.get("SLURM_SBATCH_TIMEOUT_SECONDS", "300"))
 MAX_JOB_RETRIES = 10
+SUBMISSION_RECOVERY_SECONDS = int(
+    os.environ.get("SLURM_SUBMISSION_RECOVERY_SECONDS", "600")
+)
 STATE_PATH = Path(os.path.expanduser("~/.tao_sdk_slurm_jobs.json"))
 DEFAULT_JOB_DIR_TEMPLATE = "/lustre/fsw/portfolios/edgeai/users/{user}"
 DEFAULT_PARTITION = "polar,polar3,polar4,grizzly"
@@ -85,7 +90,12 @@ class SlurmHandler(BaseHandler):
             raise ValueError("SLURM_HOSTNAME or SSH_HOST is required for the slurm backend")
 
         self.login_user = slurm_user
-        self.login_hostnames = slurm_hostnames
+        self.login_hostnames = self._filter_resolvable_hostnames(slurm_hostnames)
+        if not self.login_hostnames:
+            logger.warning(
+                "No configured SLURM hostnames resolved locally; using original list"
+            )
+            self.login_hostnames = slurm_hostnames
         self.current_hostname_index = 0
         self.login_hostname = self.login_hostnames[self.current_hostname_index]
 
@@ -97,7 +107,7 @@ class SlurmHandler(BaseHandler):
             base_results_dir
             or DEFAULT_JOB_DIR_TEMPLATE.format(user=self.login_user)
         ).rstrip("/")
-        self.partition = partition or DEFAULT_PARTITION
+        self.partition = DEFAULT_PARTITION if partition is None else partition
         self.account = account or ""
         self.container_mounts = container_mounts or "/lustre"
 
@@ -252,7 +262,9 @@ class SlurmHandler(BaseHandler):
         job_dir = self.base_results_dir
         log_dir = f"{job_dir}/slurm-logs"
         account = self.account or self._detect_default_account() or DEFAULT_ACCOUNT
-        partition = kwargs.get("partition") or dedicated_node_group or self.partition
+        partition = kwargs.get("partition", None)
+        if partition is None:
+            partition = dedicated_node_group or self.partition
         allowed_nodes = kwargs.get("allowed_nodes")
 
         num_gpus = self._num_gpus_from_shape(resource_shape)
@@ -264,6 +276,8 @@ class SlurmHandler(BaseHandler):
                 num_nodes = computed_nodes
             num_gpus = self.max_num_gpus
             exclusive = True
+        if num_nodes == 1 and num_gpus > 1:
+            docker_env_vars.setdefault("TAO_TORCHRUN_NPROC_PER_NODE", str(num_gpus))
 
         if not specs.get("results_dir"):
             specs["results_dir"] = f"{job_dir}/results/{job_id}"
@@ -291,6 +305,7 @@ class SlurmHandler(BaseHandler):
         slurm_image = image
         remote_specs = f"{job_dir}/specs/{job_id}.json"
         remote_env = f"{job_dir}/env/{job_id}.json"
+        remote_env_script = f"{job_dir}/env/{job_id}.sh"
         remote_meta = f"{job_dir}/meta/{job_id}.json"
         remote_entrypoint = f"{job_dir}/entrypoints/job_{job_id}.sh"
         remote_script = f"{job_dir}/sbatch/job_{job_id}.sbatch"
@@ -303,6 +318,7 @@ class SlurmHandler(BaseHandler):
             "remote_entrypoint": remote_entrypoint,
             "remote_specs": remote_specs,
             "remote_env": remote_env,
+            "remote_env_script": remote_env_script,
             "remote_meta": remote_meta,
             "partition": partition,
             "allowed_nodes": allowed_nodes,
@@ -330,12 +346,14 @@ class SlurmHandler(BaseHandler):
 
         specs_json = self._to_compact_json(specs)
         env_json = self._to_compact_json(docker_env_vars)
+        env_script = self._build_env_exports_script(docker_env_vars)
         meta_json = self._to_compact_json(cloud_metadata)
 
         entrypoint_script = self._build_entrypoint_script(entrypoint["command"])
         self._scp_text(specs_json, remote_specs)
-        self._scp_text(env_json, remote_env)
-        self._scp_text(meta_json, remote_meta)
+        self._scp_text(env_json, remote_env, mode="600")
+        self._scp_text(env_script, remote_env_script, mode="600")
+        self._scp_text(meta_json, remote_meta, mode="600")
         self._scp_text(entrypoint_script, remote_entrypoint)
 
         sdk_command = f"/bin/bash {shlex.quote(remote_entrypoint)}"
@@ -357,27 +375,27 @@ class SlurmHandler(BaseHandler):
             use_srun=self.use_srun_logs,
             command=sdk_command,
             docker_env_vars=docker_env_vars,
+            remote_env_script=remote_env_script,
             exclusive=exclusive,
             network=network,
             allowed_nodes=allowed_nodes,
         )
         self._scp_text(slurm_script, remote_script)
 
-        result = self._ssh(
-            f"sbatch --export=ALL {shlex.quote(remote_script)}",
-            check=False,
-            timeout=TIMEOUT_SECONDS,
+        slurm_job_id, sbatch_output = self._submit_sbatch_with_recovery(
+            job_id=job_id,
+            remote_script=remote_script,
+            job_name=job_name,
         )
-        if result.returncode != 0:
-            detail = (result.stderr or result.stdout or "").strip()
-            self._set_job_message(job_id, f"SLURM sbatch failed: {detail}")
-            raise RuntimeError(f"sbatch failed for {remote_script}: {detail}")
-
-        sbatch_output = result.stdout.strip()
-        slurm_job_id = self.get_slurm_job_id_from_output(sbatch_output)
-        if not slurm_job_id:
-            raise RuntimeError(
-                f"Could not parse SLURM job id from sbatch output: {sbatch_output!r}"
+        if slurm_job_id:
+            message = (
+                f"Job submitted to SLURM cluster "
+                f"(Job ID: {slurm_job_id}). Waiting for resources..."
+            )
+        else:
+            message = (
+                "SLURM sbatch timed out before the job id was confirmed; "
+                "recovering by job name on status polls"
             )
 
         self._jobs[job_id] = {
@@ -391,17 +409,17 @@ class SlurmHandler(BaseHandler):
             "remote_entrypoint": remote_entrypoint,
             "remote_specs": remote_specs,
             "remote_env": remote_env,
+            "remote_env_script": remote_env_script,
             "remote_meta": remote_meta,
             "image": slurm_image,
             "partition": partition,
             "allowed_nodes": allowed_nodes,
             "account": account,
             "hostname": self.login_hostname,
-            "message": (
-                f"Job submitted to SLURM cluster "
-                f"(Job ID: {slurm_job_id}). Waiting for resources..."
-            ),
+            "message": message,
         }
+        if not slurm_job_id:
+            self._jobs[job_id]["submission_unknown_since"] = time.time()
         self._save_state()
         self._set_job_message(job_id, self._jobs[job_id]["message"])
         logger.info("Submitted SLURM job %s for TAO job %s", slurm_job_id, job_id)
@@ -419,8 +437,30 @@ class SlurmHandler(BaseHandler):
 
         slurm_job_id = metadata.get("slurm_job_id")
         if not slurm_job_id:
-            self._set_job_message(job_id, "SLURM job id not recorded yet")
-            return "Pending"
+            slurm_job_id = self._recover_missing_slurm_job_id(job_id, metadata)
+            if not slurm_job_id:
+                unknown_since = metadata.get("submission_unknown_since")
+                if unknown_since:
+                    try:
+                        unknown_age = time.time() - float(unknown_since)
+                    except (TypeError, ValueError):
+                        unknown_age = 0
+                    if unknown_age > SUBMISSION_RECOVERY_SECONDS:
+                        self._set_job_message(
+                            job_id,
+                            (
+                                "SLURM job id was not confirmed after "
+                                f"{SUBMISSION_RECOVERY_SECONDS}s recovery window"
+                            ),
+                        )
+                        return "Error"
+                    self._set_job_message(
+                        job_id,
+                        "SLURM job id not confirmed yet; recovering by job name",
+                    )
+                else:
+                    self._set_job_message(job_id, "SLURM job id not recorded yet")
+                return "Pending"
 
         slurm_status = self.get_slurm_job_status(slurm_job_id)
         self._set_job_message(job_id, f"SLURM job {slurm_job_id}: {slurm_status}")
@@ -644,12 +684,24 @@ class SlurmHandler(BaseHandler):
         command: str,
         docker_env_vars: dict[str, Any],
         exclusive: bool,
+        remote_env_script: str | None = None,
         network: str | None = None,
         allowed_nodes: list[str] | str | None = None,
     ) -> str:
         """Build a Core-style sbatch script for SDK entrypoint execution."""
         time_str = f"{int(time_hours):02d}:{int((time_hours % 1) * 60):02d}:00"
         is_multi_node = num_nodes > 1
+        single_node_multi_gpu = not is_multi_node and int(num_gpus or 0) > 1
+        needs_distributed_env = is_multi_node
+        command_image_hint = f"{command} {image}".lower()
+        is_cosmos_rl = (
+            network == "cosmos-rl"
+            or "cosmos-rl" in command_image_hint
+            or "cosmos_rl" in command_image_hint
+        )
+        # TAO/Lightning launches local workers itself for single-node multi-GPU
+        # jobs. Starting one Slurm task per GPU runs the whole TAO command once
+        # per task, which duplicates training and corrupts shared status files.
         ntasks_per_node = 1
 
         script_lines = [
@@ -658,7 +710,7 @@ class SlurmHandler(BaseHandler):
             f"#SBATCH --ntasks-per-node={ntasks_per_node}",
         ]
         if num_gpus > 0:
-            script_lines.append(f"#SBATCH --gres=gpu:{num_gpus}")
+            script_lines.append(f"#SBATCH --gpus-per-node={num_gpus}")
         if is_multi_node:
             script_lines.append(f"#SBATCH --ntasks={num_nodes}")
 
@@ -666,7 +718,7 @@ class SlurmHandler(BaseHandler):
             f"#SBATCH --cpus-per-task={cpus_per_task}",
             "#SBATCH --wait-all-nodes=1",
         ])
-        if network == "cosmos-rl":
+        if is_cosmos_rl:
             script_lines.append("#SBATCH --mem=0")
         if exclusive:
             script_lines.append("#SBATCH --exclusive")
@@ -704,26 +756,42 @@ class SlurmHandler(BaseHandler):
             "",
         ])
 
-        if docker_env_vars:
+        if docker_env_vars and remote_env_script:
+            script_lines.extend([
+                "{ set +x; } 2>/dev/null  # keep env-file contents out of logs",
+                f"source {shlex.quote(remote_env_script)}",
+            ])
+        elif docker_env_vars:
             script_lines.append("{ set +x; } 2>/dev/null  # don't echo credential exports")
-        for key, value in docker_env_vars.items():
-            safe_value = str(value).replace("'", "'\"'\"'")
-            script_lines.append(f"export {key}='{safe_value}'")
+            for key, value in docker_env_vars.items():
+                safe_value = str(value).replace("'", "'\"'\"'")
+                script_lines.append(f"export {key}='{safe_value}'")
         if docker_env_vars:
-            script_lines.append("set -x  # re-enable trace after credential exports")
             script_lines.append("")
 
-        if is_multi_node:
+        if needs_distributed_env:
             script_lines.extend([
                 f"export WORLD_SIZE={num_nodes}",
                 f"export NUM_GPU_PER_NODE={num_gpus}",
+                f"export NNODES={num_nodes}",
+                f"export NPROC_PER_NODE={num_gpus}",
                 "export MASTER_PORT=29500",
                 "",
-                "NODELIST=$(scontrol show hostname $SLURM_JOB_NODELIST)",
-                "export MASTER_ADDR=$(echo $NODELIST | cut -d' ' -f1)",
-                "export NODE_RANK=$SLURM_NODEID",
-                "",
             ])
+            if is_multi_node:
+                script_lines.extend([
+                    "NODELIST=$(scontrol show hostname $SLURM_JOB_NODELIST)",
+                    "export NODE_IP_LIST=$(scontrol show hostname $SLURM_JOB_NODELIST | paste -sd ';' -)",
+                    "export MASTER_ADDR=$(echo $NODELIST | cut -d' ' -f1)",
+                    "",
+                ])
+            else:
+                script_lines.extend([
+                    "export NODE_IP_LIST=127.0.0.1",
+                    "export MASTER_ADDR=127.0.0.1",
+                    "export NODE_RANK=0",
+                    "",
+                ])
 
         cuda_override = str(docker_env_vars.get("CUDA_OVERRIDE_VERSION", "")).strip()
         if cuda_override:
@@ -747,13 +815,18 @@ class SlurmHandler(BaseHandler):
 
         container_image = self._to_pyxis_image(image)
         container_env_keys = ",".join(docker_env_vars.keys()) if docker_env_vars else ""
-        if is_multi_node:
+        if needs_distributed_env:
             multi_node_env_keys = [
+                "SLURM_NODEID",
+                "SLURM_PROCID",
                 "NODE_RANK",
+                "NODE_IP_LIST",
                 "WORLD_SIZE",
                 "MASTER_ADDR",
                 "MASTER_PORT",
                 "NUM_GPU_PER_NODE",
+                "NNODES",
+                "NPROC_PER_NODE",
             ]
             multi_node_env_str = ",".join(multi_node_env_keys)
             container_env_keys = (
@@ -770,8 +843,30 @@ class SlurmHandler(BaseHandler):
             srun_base += f" --container-env={container_env_keys}"
         if use_srun:
             srun_base += " -o $OUTFILE -e $ERRFILE --open-mode=append"
-        if network == "cosmos-rl":
+        if is_cosmos_rl:
             srun_base += " --no-container-mount-home --export=ALL"
+
+        launch_command = command
+        if is_multi_node:
+            # SLURM_NODEID is assigned by each srun task, not by the outer
+            # batch shell. Defer NODE_RANK expansion until inside srun so
+            # multi-node launchers such as Cosmos-RL do not see every node as
+            # worker 0 and rendezvous on localhost.
+            launch_command = (
+                "bash -lc "
+                + shlex.quote(
+                    f'export NODE_RANK="${{SLURM_NODEID:-${{SLURM_PROCID:-0}}}}"; exec {command}'
+                )
+            )
+        if single_node_multi_gpu:
+            unset_slurm_env = (
+                "for _tao_env in $(env | awk -F= '/^(SLURM|PMI)_/ {print $1}'); "
+                "do unset $_tao_env; done"
+            )
+            launch_command = (
+                "bash -lc "
+                + shlex.quote(f"{unset_slurm_env}; exec {command}")
+            )
 
         if use_timeout:
             timeout_mins = (
@@ -779,18 +874,56 @@ class SlurmHandler(BaseHandler):
                 if timeout_hours
                 else int(max(time_hours - 0.2, 0.1) * 60)
             )
-            script_lines.append(f"timeout {timeout_mins}m {srun_base} -- {command}")
+            launch_line = f"timeout {timeout_mins}m {srun_base} -- {launch_command}"
         else:
-            script_lines.append(f"{srun_base} -- {command}")
+            launch_line = f"{srun_base} -- {launch_command}"
+
+        if is_cosmos_rl and is_multi_node:
+            script_lines.extend([
+                "_tao_completion_marker=\"${TAO_RESULTS_ROOT%/}/${TAO_JOB_ID}/_tao_job_complete\"",
+                "_tao_srun_done=$(mktemp)",
+                "rm -f \"$_tao_srun_done\"",
+                "(",
+                "    while [[ ! -f \"$_tao_srun_done\" ]]; do",
+                "        if [[ -f \"$_tao_completion_marker\" ]]; then",
+                "            sleep ${TAO_SLURM_SUCCESS_GRACE_SECONDS:-120}",
+                "            if [[ ! -f \"$_tao_srun_done\" ]]; then",
+                "                echo \"TAO completion marker detected; canceling lingering Slurm step ${SLURM_JOB_ID}.0\"",
+                "                scancel \"${SLURM_JOB_ID}.0\" 2>/dev/null || true",
+                "            fi",
+                "            break",
+                "        fi",
+                "        sleep 15",
+                "    done",
+                ") &",
+                "_tao_watchdog_pid=$!",
+                launch_line,
+                "_tao_srun_rc=$?",
+                "touch \"$_tao_srun_done\"",
+                "kill \"$_tao_watchdog_pid\" 2>/dev/null || true",
+                "wait \"$_tao_watchdog_pid\" 2>/dev/null || true",
+                "rm -f \"$_tao_srun_done\"",
+                "if [[ -f \"$_tao_completion_marker\" && $_tao_srun_rc -ne 0 ]]; then",
+                "    echo \"TAO completion marker exists; treating lingering Slurm cleanup as success\"",
+                "    _tao_srun_rc=0",
+                "fi",
+            ])
+        else:
+            script_lines.extend([
+                launch_line,
+                "_tao_srun_rc=$?",
+            ])
 
         if use_timeout and use_requeue:
             script_lines.extend([
                 "",
                 "# Launch self again when timeout exits with code 124",
-                "if [[ $? == 124 ]]; then",
+                "if [[ $_tao_srun_rc == 124 ]]; then",
                 "    scontrol requeue $SLURM_JOB_ID",
                 "fi",
             ])
+
+        script_lines.append("exit $_tao_srun_rc")
 
         return "\n".join(script_lines) + "\n"
 
@@ -800,13 +933,19 @@ class SlurmHandler(BaseHandler):
             return "ERROR"
 
         quoted_id = shlex.quote(str(slurm_job_id))
-        result = self._ssh(
-            f"squeue --job={quoted_id} --format='%T' --noheader",
-            check=False,
-            timeout=TIMEOUT_SECONDS,
-        )
-        if result.returncode == 0 and result.stdout.strip():
-            return result.stdout.strip().splitlines()[0].strip().upper()
+        try:
+            result = self._ssh(
+                f"squeue --job={quoted_id} --format='%T' --noheader",
+                check=False,
+                timeout=TIMEOUT_SECONDS,
+            )
+            if result.returncode == 0 and result.stdout.strip():
+                return result.stdout.strip().splitlines()[0].strip().upper()
+        except subprocess.TimeoutExpired:
+            logger.warning(
+                "squeue timed out for SLURM job %s; falling back to sacct",
+                slurm_job_id,
+            )
 
         result = self._ssh(
             f"sacct --job={quoted_id} --format=State --noheader --parsable2",
@@ -881,28 +1020,36 @@ class SlurmHandler(BaseHandler):
         if not self.check_path_exists(remote_script):
             return False, None, f"sbatch script not found at {remote_script}"
 
-        result = self._ssh(
-            f"sbatch --export=ALL {shlex.quote(remote_script)}",
-            check=False,
-            timeout=TIMEOUT_SECONDS,
-        )
-        if result.returncode != 0:
-            return False, None, (result.stderr or result.stdout or "").strip()
-
-        new_slurm_job_id = self.get_slurm_job_id_from_output(result.stdout)
-        if not new_slurm_job_id:
-            return False, None, f"could not parse sbatch output: {result.stdout!r}"
-
         failed_ids = metadata.setdefault("failed_slurm_job_ids", [])
+        exclude_job_ids = {str(failed_slurm_job_id), *map(str, failed_ids)}
+        try:
+            new_slurm_job_id, _ = self._submit_sbatch_with_recovery(
+                job_id=job_id,
+                remote_script=remote_script,
+                job_name=metadata.get("job_name") or self.get_job_name(job_id),
+                exclude_slurm_job_ids=exclude_job_ids,
+            )
+        except Exception as exc:
+            return False, None, str(exc)
+
         if failed_slurm_job_id and failed_slurm_job_id not in failed_ids:
             failed_ids.append(failed_slurm_job_id)
         metadata["retry_count"] = retry_count + 1
         metadata["slurm_job_id"] = new_slurm_job_id
-        metadata["message"] = (
-            f"Job resubmitted after infrastructure failure "
-            f"(attempt {retry_count + 1}/{MAX_JOB_RETRIES}); "
-            f"new SLURM Job ID: {new_slurm_job_id}"
-        )
+        if new_slurm_job_id:
+            metadata.pop("submission_unknown_since", None)
+            metadata["message"] = (
+                f"Job resubmitted after infrastructure failure "
+                f"(attempt {retry_count + 1}/{MAX_JOB_RETRIES}); "
+                f"new SLURM Job ID: {new_slurm_job_id}"
+            )
+        else:
+            metadata["submission_unknown_since"] = time.time()
+            metadata["message"] = (
+                f"Job resubmitted after infrastructure failure "
+                f"(attempt {retry_count + 1}/{MAX_JOB_RETRIES}); "
+                "SLURM job id recovery is pending"
+            )
         self._save_state()
         return True, new_slurm_job_id, None
 
@@ -1040,12 +1187,44 @@ class SlurmHandler(BaseHandler):
         return result.returncode == 0 and result.stdout.strip() == "exists"
 
     def check_path_exists(self, remote_path: str) -> bool:
+        remote_path = self._remote_uri_to_path(remote_path)
         result = self._ssh(
             f"test -e {shlex.quote(remote_path)} && echo exists || echo not_found",
             check=False,
             timeout=TIMEOUT_SECONDS,
         )
         return result.returncode == 0 and result.stdout.strip() == "exists"
+
+    def read_remote_file(
+        self,
+        remote_path: str,
+        tail_lines: int | None = None,
+    ) -> str | None:
+        """Read a file on the SLURM filesystem via SSH."""
+        return self._read_remote_log_file(
+            self._remote_uri_to_path(remote_path),
+            tail_lines=tail_lines,
+        )
+
+    def list_remote_files(
+        self,
+        remote_path: str,
+        *,
+        max_depth: int = 8,
+    ) -> list[str]:
+        """List files under a SLURM filesystem path via SSH."""
+        remote_path = self._remote_uri_to_path(remote_path)
+        result = self._ssh(
+            (
+                f"test -d {shlex.quote(remote_path)} && "
+                f"find {shlex.quote(remote_path)} -maxdepth {int(max_depth)} -type f -print"
+            ),
+            check=False,
+            timeout=TIMEOUT_SECONDS,
+        )
+        if result.returncode != 0 or not result.stdout:
+            return []
+        return [line.strip() for line in result.stdout.splitlines() if line.strip()]
 
     def test_ssh_connection(self) -> tuple[bool, str]:
         result = self._ssh(
@@ -1074,6 +1253,31 @@ class SlurmHandler(BaseHandler):
             self.login_hostname,
         )
         return True
+
+    @staticmethod
+    def _filter_resolvable_hostnames(hostnames: list[str]) -> list[str]:
+        resolved: list[str] = []
+        skipped: list[str] = []
+        seen: set[str] = set()
+
+        for hostname in hostnames:
+            hostname = hostname.strip()
+            if not hostname or hostname in seen:
+                continue
+            seen.add(hostname)
+            try:
+                socket.getaddrinfo(hostname, None)
+            except socket.gaierror:
+                skipped.append(hostname)
+                continue
+            resolved.append(hostname)
+
+        if skipped:
+            logger.warning(
+                "Skipping unresolvable SLURM hostname(s): %s",
+                ", ".join(skipped),
+            )
+        return resolved
 
     def _find_ssh_key(self) -> str | None:
         ssh_dirs = [os.path.join(os.path.expanduser("~"), ".ssh")]
@@ -1145,6 +1349,8 @@ class SlurmHandler(BaseHandler):
         remote_command: str,
         check: bool = True,
         timeout: int = TIMEOUT_SECONDS,
+        retry_on_timeout: bool = True,
+        retry_on_connection_failure: bool = True,
     ) -> subprocess.CompletedProcess:
         attempts = max(len(self.login_hostnames), 1)
         last_result: subprocess.CompletedProcess | None = None
@@ -1163,12 +1369,16 @@ class SlurmHandler(BaseHandler):
                 )
             except subprocess.TimeoutExpired as exc:
                 last_exc = exc
-                if attempt + 1 < attempts and self._switch_to_next_hostname():
+                if (
+                    retry_on_timeout
+                    and attempt + 1 < attempts
+                    and self._switch_to_next_hostname()
+                ):
                     continue
                 raise
 
             last_result = result
-            if self._is_connection_failure(result):
+            if retry_on_connection_failure and self._is_connection_failure(result):
                 if attempt + 1 < attempts and self._switch_to_next_hostname():
                     continue
 
@@ -1194,7 +1404,194 @@ class SlurmHandler(BaseHandler):
             raise last_exc
         raise RuntimeError("SSH command failed without a result")
 
-    def _scp_text(self, content: str, remote_path: str) -> None:
+    def _submit_sbatch_with_recovery(
+        self,
+        job_id: str,
+        remote_script: str,
+        job_name: str,
+        exclude_slurm_job_ids: set[str] | None = None,
+    ) -> tuple[str | None, str]:
+        """Submit an sbatch script without creating duplicates on SSH timeout.
+
+        ``sbatch`` is not idempotent. A local SSH timeout can happen after the
+        scheduler has accepted the job, and blindly failing over to another
+        login host submits the same script again. For submissions, make exactly
+        one remote attempt, then recover by looking up the exact generated
+        SLURM job name.
+        """
+        exclude_slurm_job_ids = {str(j) for j in (exclude_slurm_job_ids or set()) if j}
+        existing_job_id = self._find_active_slurm_job_by_name(
+            job_name,
+            exclude_slurm_job_ids=exclude_slurm_job_ids,
+        )
+        if existing_job_id:
+            message = (
+                f"Reusing existing active SLURM job {existing_job_id} for {job_name} "
+                "before sbatch submission"
+            )
+            self._set_job_message(job_id, message)
+            logger.warning("%s", message)
+            return existing_job_id, f"Submitted batch job {existing_job_id}"
+
+        command = f"sbatch --export=ALL {shlex.quote(remote_script)}"
+        try:
+            result = self._ssh(
+                command,
+                check=False,
+                timeout=SBATCH_TIMEOUT_SECONDS,
+                retry_on_timeout=False,
+                retry_on_connection_failure=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            recovered_job_id = self._find_active_slurm_job_by_name(
+                job_name,
+                exclude_slurm_job_ids=exclude_slurm_job_ids,
+            )
+            if recovered_job_id:
+                message = (
+                    f"Recovered SLURM job {recovered_job_id} for {job_name} "
+                    "after sbatch SSH timeout"
+                )
+                self._set_job_message(job_id, message)
+                logger.warning("%s", message)
+                return recovered_job_id, f"Submitted batch job {recovered_job_id}"
+
+            detail = (
+                f"sbatch timed out for {remote_script}; no active SLURM job "
+                f"named {job_name!r} was found"
+            )
+            self._set_job_message(job_id, detail)
+            logger.warning("%s", detail)
+            return None, detail
+
+        sbatch_output = "\n".join(
+            part
+            for part in (
+                (result.stdout or "").strip(),
+                (result.stderr or "").strip(),
+            )
+            if part
+        )
+        slurm_job_id = self.get_slurm_job_id_from_output(sbatch_output)
+        if result.returncode == 0 and slurm_job_id:
+            return slurm_job_id, sbatch_output
+
+        recovered_job_id = self._find_active_slurm_job_by_name(
+            job_name,
+            exclude_slurm_job_ids=exclude_slurm_job_ids,
+        )
+        if recovered_job_id:
+            message = (
+                f"Recovered SLURM job {recovered_job_id} for {job_name} "
+                "after ambiguous sbatch result"
+            )
+            self._set_job_message(job_id, message)
+            logger.warning("%s: %s", message, sbatch_output)
+            return recovered_job_id, f"Submitted batch job {recovered_job_id}"
+
+        if result.returncode != 0:
+            detail = sbatch_output or f"return code {result.returncode}"
+            if self._is_connection_failure(result):
+                detail = (
+                    f"ambiguous sbatch SSH failure for {remote_script}: {detail}; "
+                    "SLURM job id recovery is pending"
+                )
+                self._set_job_message(job_id, detail)
+                logger.warning("%s", detail)
+                return None, detail
+            self._set_job_message(job_id, f"SLURM sbatch failed: {detail}")
+            raise RuntimeError(f"sbatch failed for {remote_script}: {detail}")
+
+        raise RuntimeError(
+            f"Could not parse SLURM job id from sbatch output: {sbatch_output!r}"
+        )
+
+    def _find_active_slurm_job_by_name(
+        self,
+        job_name: str,
+        exclude_slurm_job_ids: set[str] | None = None,
+    ) -> str | None:
+        exclude_slurm_job_ids = {str(j) for j in (exclude_slurm_job_ids or set()) if j}
+        try:
+            result = self._ssh(
+                (
+                    f"squeue -h -u {shlex.quote(self.login_user)} "
+                    f"--name={shlex.quote(job_name)} -o '%i|%j|%T|%V'"
+                ),
+                check=False,
+                timeout=TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            logger.warning("Timed out while recovering SLURM job by name %s", job_name)
+            return None
+        if result.returncode != 0:
+            logger.warning(
+                "Failed to recover SLURM job by name %s: %s",
+                job_name,
+                (result.stderr or result.stdout or "").strip(),
+            )
+            return None
+
+        candidates: list[tuple[int, str]] = []
+        active_states = {
+            "PENDING",
+            "CONFIGURING",
+            "RUNNING",
+            "RESIZING",
+            "COMPLETING",
+            "SUSPENDED",
+        }
+        for line in result.stdout.splitlines():
+            fields = line.strip().split("|")
+            if len(fields) < 3:
+                continue
+            slurm_job_id, found_name, state = fields[:3]
+            slurm_job_id = slurm_job_id.strip()
+            if (
+                found_name.strip() != job_name
+                or slurm_job_id in exclude_slurm_job_ids
+                or state.strip().upper() not in active_states
+            ):
+                continue
+            try:
+                sort_key = int(slurm_job_id)
+            except ValueError:
+                sort_key = -1
+            candidates.append((sort_key, slurm_job_id))
+
+        if not candidates:
+            return None
+        candidates.sort()
+        return candidates[0][1]
+
+    def _recover_missing_slurm_job_id(
+        self,
+        job_id: str,
+        metadata: dict[str, Any],
+    ) -> str | None:
+        job_name = metadata.get("job_name") or self.get_job_name(job_id)
+        failed_ids = {
+            str(j)
+            for j in metadata.get("failed_slurm_job_ids", [])
+            if j
+        }
+        recovered_job_id = self._find_active_slurm_job_by_name(
+            job_name,
+            exclude_slurm_job_ids=failed_ids,
+        )
+        if not recovered_job_id:
+            return None
+
+        metadata["slurm_job_id"] = recovered_job_id
+        metadata.pop("submission_unknown_since", None)
+        metadata["message"] = (
+            f"Recovered SLURM job {recovered_job_id} for {job_name} by job name"
+        )
+        self._save_state()
+        self._set_job_message(job_id, metadata["message"])
+        return recovered_job_id
+
+    def _scp_text(self, content: str, remote_path: str, mode: str | None = None) -> None:
         remote_dir = os.path.dirname(remote_path)
         if remote_dir:
             self._ssh(f"mkdir -p {shlex.quote(remote_dir)}", check=True)
@@ -1221,6 +1618,11 @@ class SlurmHandler(BaseHandler):
                     timeout=TIMEOUT_SECONDS,
                 )
                 if result.returncode == 0:
+                    if mode:
+                        self._ssh(
+                            f"chmod {shlex.quote(str(mode))} {shlex.quote(remote_path)}",
+                            check=True,
+                        )
                     return
                 if self._is_connection_failure(result):
                     if attempt + 1 < attempts and self._switch_to_next_hostname():
@@ -1236,6 +1638,19 @@ class SlurmHandler(BaseHandler):
                 os.unlink(local_path)
             except OSError:
                 pass
+
+    @staticmethod
+    def _build_env_exports_script(env_vars: dict[str, Any]) -> str:
+        lines = [
+            "#!/bin/bash",
+            "{ set +x; } 2>/dev/null",
+        ]
+        for key, value in env_vars.items():
+            if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", str(key)):
+                raise ValueError(f"Invalid environment variable name: {key!r}")
+            safe_value = str(value).replace("'", "'\"'\"'")
+            lines.append(f"export {key}='{safe_value}'")
+        return "\n".join(lines) + "\n"
 
     def _is_connection_failure(self, result: subprocess.CompletedProcess) -> bool:
         if result.returncode == 255:
@@ -1405,6 +1820,15 @@ class SlurmHandler(BaseHandler):
         if parsed.netloc:
             return f"/{parsed.netloc}{parsed.path}"
         return parsed.path or value.replace("slurm://", "/", 1)
+
+    @staticmethod
+    def _remote_uri_to_path(value: str) -> str:
+        if value.startswith("lustre://"):
+            value = value.removeprefix("lustre://")
+            return value if value.startswith("/") else f"/{value}"
+        if value.startswith("slurm://"):
+            return SlurmHandler._slurm_url_to_path(value)
+        return value
 
     def _detect_default_account(self) -> str | None:
         result = self._ssh(

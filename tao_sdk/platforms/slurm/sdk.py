@@ -260,20 +260,45 @@ class SlurmSDK:
         return self._store.list_jobs(status=status)
 
     def get_checkpoints(self, job_id: str) -> list[str]:
-        """List checkpoint files in the job's results dir, filtered by extension.
-
-        For ``lustre://`` results dirs, listing is currently not implemented —
-        returns an empty list. S3-backed results dirs work via ``list_path``.
-        """
+        """List checkpoint files in the job's results dir, filtered by extension."""
         results = self.get_job_results_dir(job_id)
-        if not results or results.startswith("lustre://"):
+        if not results:
             return []
+        exts = (".pth", ".tlt", ".hdf5", ".pt", ".ckpt", ".engine", ".onnx", ".trt")
+        if results.startswith("lustre://"):
+            try:
+                files = self._handler.list_remote_files(results)
+            except Exception:
+                return []
+            return [f for f in files if f.lower().endswith(exts)]
         try:
             files = self.list_path(results)
         except Exception:
             return []
-        exts = (".pth", ".tlt", ".hdf5", ".pt", ".ckpt", ".engine", ".onnx", ".trt")
         return [f for f in files if f.lower().endswith(exts)]
+
+    def read_job_result_file(self, job_id: str, relative_path: str) -> str:
+        """Read a text artifact from a job's results dir.
+
+        AutoML uses this for SLURM jobs whose metrics are written to structured
+        TAO artifacts on Lustre rather than to stdout.
+        """
+        results = self.get_job_results_dir(job_id)
+        if not results:
+            return ""
+        rel = str(relative_path).lstrip("/")
+        if results.startswith("lustre://"):
+            payload = self._handler.read_remote_file(f"{results.rstrip('/')}/{rel}")
+            return payload or ""
+        try:
+            import fsspec
+            fs = self._get_fs()
+            path = f"{results.rstrip('/')}/{rel}"
+            fs_path = path.split("://", 1)[1] if "://" in path else path
+            with fs.open(fs_path, "r") as f:
+                return f.read()
+        except Exception:
+            return ""
 
     # ------------------------------------------------------------------
     # Dataset utilities

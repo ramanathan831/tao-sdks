@@ -92,7 +92,9 @@ def test_heredoc_decodes_to_script_runner_source():
 
 def test_heredoc_writes_to_expected_path():
     ep = build_entrypoint(command="x")
-    assert "> /tmp/_tao_runner.py" in ep["command"]
+    assert 'TAO_RUNNER_PATH="/tmp/_tao_runner_${SLURM_PROCID:-${PMI_RANK:-$$}}.py"' in ep["command"]
+    assert '> "$TAO_RUNNER_PATH"' in ep["command"]
+    assert 'python "$TAO_RUNNER_PATH"' in ep["command"]
 
 
 def test_pip_install_line_present():
@@ -186,7 +188,7 @@ def test_command_contains_required_pieces():
     ep = build_entrypoint(command="my_train --x {config_path}",
                           specs={"a": 1})
     assert "pip install" in ep["command"]
-    assert "base64 -d > /tmp/_tao_runner.py" in ep["command"]
-    assert "python /tmp/_tao_runner.py" in ep["command"]
+    assert 'base64 -d > "$TAO_RUNNER_PATH"' in ep["command"]
+    assert 'python "$TAO_RUNNER_PATH"' in ep["command"]
     # The user's command template is shlex-quoted, so look for it inside quotes
     assert "my_train --x {config_path}" in ep["command"]
