@@ -1,6 +1,9 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 """Platform handlers and SDKs for TAO.
 
-Each platform (Lepton, Brev) is a sub-package under ``platforms/`` containing
+Each platform (Brev, Docker, SLURM, Kubernetes) is a sub-package under ``platforms/`` containing
 both the low-level handler (executes jobs against the platform API) and the
 user-facing SDK class (the public client). The ``protocol`` and ``base`` modules
 define the contract platforms implement; ``registry`` discovers handlers via the

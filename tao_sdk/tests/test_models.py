@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 """Tests for tao_sdk.models."""
 
 import pytest
@@ -17,12 +20,12 @@ class TestJob:
     def test_to_dict_roundtrip(self):
         job = Job(
             id="j-2", network_arch="nvdinov2", action="eval",
-            workspace_id="ws-1", backend_type="lepton",
+            workspace_id="ws-1", backend_type="brev",
             backend_job_id="tao-job-j-2", status="Running",
         )
         d = job.to_dict()
         assert d["job_id"] == "j-2"
-        assert d["backend_type"] == "lepton"
+        assert d["backend_type"] == "brev"
         assert d["status"] == "Running"
         assert "network_arch" in d
 
@@ -53,5 +56,5 @@ class TestCheckpoint:
 class TestCredentialError:
 
     def test_is_exception(self):
-        with pytest.raises(CredentialError, match="LEPTON"):
-            raise CredentialError("Missing LEPTON_AUTH_TOKEN")
+        with pytest.raises(CredentialError, match="BREV_API_TOKEN"):
+            raise CredentialError("Missing BREV_API_TOKEN")

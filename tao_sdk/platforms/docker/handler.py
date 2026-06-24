@@ -1,21 +1,10 @@
-# Copyright (c) 2024, NVIDIA CORPORATION.  All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-FileCopyrightText: Copyright (c) 2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 
 """Local Docker execution handler for TAO SDK.
 
 This handler mirrors the Docker lifecycle shape from TAO Core's local Docker
-backend while following the SDK handler principles used by Lepton/Brev:
+backend while following the SDK handler principles used by Brev:
 
 * Standalone SDK module with no TAO Core imports or MongoDB dependency.
 * Lazily constructed from SDK credentials/environment.
@@ -138,6 +127,7 @@ class DockerHandler(BaseHandler):
         num_nodes: int = 1,
         entrypoint: dict | None = None,
         mounts: list | None = None,
+        shm_size: int | str | None = None,
         **kwargs,
     ) -> dict:
         """Create a local Docker container for an SDK job."""
@@ -174,13 +164,13 @@ class DockerHandler(BaseHandler):
         self._update_job_status(job_id, "Pending", f"Preparing Docker image {image}")
         self._ensure_image(image, job_id)
         self._remove_existing_container(container_name)
+        self._ensure_network(job_id)
 
         run_kwargs = {
             "image": image,
             "command": command,
             "name": container_name,
             "network": self.docker_network,
-            "tmpfs": {"/dev/shm": ""},
             "detach": True,
             "auto_remove": self.auto_remove,
             "environment": env,
@@ -193,6 +183,10 @@ class DockerHandler(BaseHandler):
                 "tao-sdk-action": action or "",
             },
         }
+        if shm_size is not None:
+            run_kwargs["shm_size"] = shm_size
+        else:
+            run_kwargs["tmpfs"] = {"/dev/shm": ""}
         self._add_gpu_run_kwargs(run_kwargs, env, num_gpus)
 
         logger.info("Starting Docker container %s with image %s", container_name, image)
@@ -474,6 +468,43 @@ class DockerHandler(BaseHandler):
         except AttributeError:
             return
 
+    def _ensure_network(self, job_id: str):
+        """Ensure the configured Docker network exists before container launch."""
+        if not self.docker_network:
+            return
+
+        try:
+            self._client.networks.get(self.docker_network)
+            return
+        except AttributeError:
+            logger.debug("Docker client has no networks API; skipping network precheck")
+            return
+        except self._not_found_errors:
+            pass
+        except Exception as e:
+            raise RuntimeError(
+                f"Failed to inspect Docker network {self.docker_network!r}: {e}"
+            ) from e
+
+        self._update_job_status(
+            job_id,
+            "Pending",
+            f"Creating Docker network {self.docker_network}",
+        )
+        try:
+            self._client.networks.create(self.docker_network)
+        except Exception as e:
+            # If a concurrent launcher created it after our miss, treat that as
+            # success. Otherwise surface a clear pre-launch failure.
+            try:
+                self._client.networks.get(self.docker_network)
+                return
+            except Exception:
+                raise RuntimeError(
+                    f"Docker network {self.docker_network!r} does not exist "
+                    f"and could not be created: {e}"
+                ) from e
+
     def _ensure_image(self, image: str, job_id: str):
         if self.pull_policy == "never":
             return
@@ -634,8 +665,11 @@ class DockerHandler(BaseHandler):
 
     @staticmethod
     def _resolve_num_gpus(resource_shape: str | None, kwargs: dict) -> int:
-        if kwargs.get("num_gpus") is not None:
-            return int(kwargs["num_gpus"])
+        value = kwargs.get("num_gpus")
+        if value is None:
+            value = kwargs.get("num_gpu")
+        if value is not None:
+            return int(value)
         if not resource_shape:
             return 1
         match = re.search(r"(?:^|[.:-])(\d+)$", str(resource_shape))

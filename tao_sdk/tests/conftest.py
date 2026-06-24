@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 """Shared fixtures for tao_sdk tests."""
 
 import os
@@ -15,28 +18,27 @@ def _unset_backend():
 
 
 @pytest.fixture
-def lepton_env(tmp_path, monkeypatch):
-    """Set minimal Lepton env vars for SDK initialization."""
-    monkeypatch.setenv("LEPTON_WORKSPACE_ID", "test-workspace")
-    monkeypatch.setenv("LEPTON_AUTH_TOKEN", "test-token")
+def platform_env(tmp_path, monkeypatch):
+    """Set minimal platform env vars for SDK initialization."""
+    monkeypatch.setenv("BREV_API_TOKEN", "test-token")
     # State file in tmp dir so tests don't pollute working directory
     return str(tmp_path / "tao_session_state.json")
 
 
 @pytest.fixture
-def cloud_env(lepton_env, monkeypatch):
-    """Set cloud storage env vars on top of lepton_env."""
+def cloud_env(platform_env, monkeypatch):
+    """Set cloud storage env vars on top of platform_env."""
     monkeypatch.setenv("ACCESS_KEY", "test-key")
     monkeypatch.setenv("SECRET_KEY", "test-secret")
     monkeypatch.setenv("S3_ENDPOINT_URL", "https://s3.test.example.com")
     monkeypatch.setenv("S3_BUCKET_NAME", "test-bucket")
     monkeypatch.setenv("NGC_KEY", "test-ngc-key")
-    return lepton_env
+    return platform_env
 
 
 @pytest.fixture
-def mock_lepton_handler():
-    """A MagicMock that stands in for LeptonHandler."""
+def mock_handler():
+    """A MagicMock that stands in for a platform handler."""
     handler = MagicMock()
     handler.get_job_name.return_value = "tao-job-00000000-0000-0000-0000"
     handler.normalize_status.side_effect = lambda raw: "Complete" if raw is None else raw

@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 """SLURM platform support — runs jobs on a remote SLURM cluster via SSH.
 
 Exposes both the low-level ``SlurmHandler`` (used by the SDK internally and

@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 """Tests for ``tao_sdk.script_runner.build_entrypoint``.
 
 Covers mode inference, argparse-CLI construction, base64 heredoc round-trip,
@@ -96,6 +99,8 @@ def test_pip_install_line_present():
     ep = build_entrypoint(command="x")
     assert "pip install" in ep["command"]
     assert "fsspec" in ep["command"]
+    assert "fsspec>=2024.6.0" in ep["command"]
+    assert "s3fs>=2024.6.0" in ep["command"]
     assert "huggingface_hub" in ep["command"]
 
 

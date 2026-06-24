@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 """Kubernetes platform SDK for TAO.
 
 Submits and monitors GPU training jobs as Kubernetes ``Jobs`` (single-pod) on
@@ -45,8 +48,7 @@ class KubernetesSDK:
         - NGC_KEY (for nvcr.io image pulls), HF_TOKEN (passed to containers)
         - S3_BUCKET_NAME, ACCESS_KEY, SECRET_KEY, S3_ENDPOINT_URL (for S3 I/O)
 
-    Single-pod jobs only. For multi-node, use Lepton or extend with Volcano /
-    MPI Operator.
+    Single-pod jobs only. For multi-node, extend with Volcano / MPI Operator.
     """
 
     def __init__(

@@ -12,12 +12,6 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Lepton handler ships in the wheel; the extra installs the optional Python
-# deps the handler needs at runtime (the official Lepton SDK + requests).
-lepton = [
-    "leptonai>=0.22",
-    "requests>=2.28",
-]
 # Brev handler ships in the wheel and shells out to the brev CLI binary.
 # No extra Python deps; this extra exists for naming symmetry and future
 # optional Python deps.
@@ -29,14 +23,19 @@ slurm = []
 # Kubernetes handler — uses the official kubernetes Python client.
 kubernetes = ["kubernetes>=28.0"]
 # Convenience meta-extra.
-all = ["nvidia-tao-sdk[lepton,brev,docker,slurm,kubernetes]"]
+all = ["nvidia-tao-sdk[brev,docker,slurm,kubernetes]"]
 dev = [
     "nvidia-tao-sdk[all]",
     "pytest>=7.0",
+    # Test-only: the in-container runtime helpers (download/upload) use fsspec,
+    # and test_script_runner.py patches `fsspec.core.url_to_fs`, which requires
+    # the real fsspec module to be importable. fsspec is deliberately NOT a
+    # runtime dependency — the container pip-installs it via _DEFAULT_INSTALL_DEPS
+    # (see script_runner.py), and build_entrypoint never touches it.
+    "fsspec",
 ]
 
 [project.entry-points."tao_sdk.platforms"]
-lepton     = "tao_sdk.platforms.lepton:LeptonHandler"
 brev       = "tao_sdk.platforms.brev:BrevHandler"
 docker     = "tao_sdk.platforms.docker:DockerHandler"
 slurm      = "tao_sdk.platforms.slurm:SlurmHandler"

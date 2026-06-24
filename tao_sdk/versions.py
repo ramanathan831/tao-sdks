@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 """Resolve TAO container image and wheel version references against ``versions.yaml``.
 
 The skill bank declares its canonical image and wheel registry in a single file
@@ -117,7 +120,7 @@ def resolve_image(key: str, manifest: dict[str, Any] | None = None) -> str:
 
 
 def resolve_wheel(key: str, manifest: dict[str, Any] | None = None) -> str:
-    """Resolve ``tao_sdk_lepton`` to its wheel spec from the manifest's ``wheels`` tree."""
+    """Resolve ``tao_sdk_brev`` to its wheel spec from the manifest's ``wheels`` tree."""
     return _resolve(key, manifest, "wheels")
 
 

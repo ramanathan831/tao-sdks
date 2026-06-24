@@ -1,16 +1,5 @@
-# Copyright (c) 2024, NVIDIA CORPORATION.  All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-FileCopyrightText: Copyright (c) 2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 
 """Core-aligned SLURM execution handler for TAO SDK.
 
@@ -40,6 +29,7 @@ import subprocess
 import tempfile
 import time
 import traceback
+import fcntl
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -218,7 +208,7 @@ class SlurmHandler(BaseHandler):
         preferred_node_group: str | None = None,
         preference: list[str] | None = None,
     ) -> tuple[str | None, str | None]:
-        """Represent CPU-only requests without forcing Lepton shape semantics."""
+        """Represent CPU-only requests without forcing cloud-shape semantics."""
         return "gpu.0", preferred_node_group
 
     def get_mount_objects(
@@ -663,7 +653,7 @@ class SlurmHandler(BaseHandler):
         ntasks_per_node = 1
 
         script_lines = [
-            "#!/bin/bash -x",
+            "#!/bin/bash",
             f"#SBATCH --nodes={num_nodes}",
             f"#SBATCH --ntasks-per-node={ntasks_per_node}",
         ]
@@ -714,10 +704,13 @@ class SlurmHandler(BaseHandler):
             "",
         ])
 
+        if docker_env_vars:
+            script_lines.append("{ set +x; } 2>/dev/null  # don't echo credential exports")
         for key, value in docker_env_vars.items():
             safe_value = str(value).replace("'", "'\"'\"'")
             script_lines.append(f"export {key}='{safe_value}'")
         if docker_env_vars:
+            script_lines.append("set -x  # re-enable trace after credential exports")
             script_lines.append("")
 
         if is_multi_node:
@@ -1472,7 +1465,7 @@ class SlurmHandler(BaseHandler):
         return metadata
 
     def _discover_job_metadata(self, job_id: str) -> dict[str, Any] | None:
-        """Discover a SLURM job by backend job name, like Lepton's API lookup."""
+        """Discover a SLURM job by backend job name via squeue/sacct lookup."""
         job_name = self.get_job_name(job_id)
         discovered = self._find_slurm_job_by_name(job_name)
         if not discovered:
@@ -1539,17 +1532,40 @@ class SlurmHandler(BaseHandler):
             self._save_state()
 
     def _load_state(self) -> dict[str, dict[str, Any]]:
+        lock_path = STATE_PATH.with_suffix(STATE_PATH.suffix + ".lock")
         try:
-            if STATE_PATH.exists():
-                loaded = json.loads(STATE_PATH.read_text())
-                if isinstance(loaded, dict):
-                    return loaded
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            with lock_path.open("w") as lock_file:
+                fcntl.flock(lock_file, fcntl.LOCK_SH)
+                if STATE_PATH.exists():
+                    loaded = json.loads(STATE_PATH.read_text())
+                    if isinstance(loaded, dict):
+                        return loaded
         except Exception as exc:
             logger.warning("Failed to read SLURM state file %s: %s", STATE_PATH, exc)
         return {}
 
     def _save_state(self) -> None:
+        lock_path = STATE_PATH.with_suffix(STATE_PATH.suffix + ".lock")
+        tmp_path = STATE_PATH.with_name(f"{STATE_PATH.name}.{os.getpid()}.tmp")
         try:
-            STATE_PATH.write_text(json.dumps(self._jobs, indent=2, sort_keys=True))
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            with lock_path.open("w") as lock_file:
+                fcntl.flock(lock_file, fcntl.LOCK_EX)
+                existing = {}
+                if STATE_PATH.exists():
+                    try:
+                        loaded = json.loads(STATE_PATH.read_text())
+                        if isinstance(loaded, dict):
+                            existing = loaded
+                    except Exception:
+                        logger.warning("Ignoring unreadable SLURM state file during save: %s", STATE_PATH)
+                existing.update(self._jobs)
+                tmp_path.write_text(json.dumps(existing, indent=2, sort_keys=True))
+                os.replace(tmp_path, STATE_PATH)
         except Exception as exc:
             logger.warning("Failed to write SLURM state file %s: %s", STATE_PATH, exc)
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass

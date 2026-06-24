@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 """Platform handler registry for TAO SDK.
 
 Discovers platform handlers via Python entry points (group:
@@ -22,7 +25,7 @@ def get_handler_class(backend_type: str) -> type:
     Results are cached after first lookup.
 
     Args:
-        backend_type: Backend name (e.g., 'lepton', 'brev').
+        backend_type: Backend name (e.g., 'brev', 'docker').
 
     Returns:
         The handler class (not an instance).
@@ -49,7 +52,6 @@ def get_handler_class(backend_type: str) -> type:
     # Fallback: direct import. Used when entry-point metadata is unavailable
     # (e.g., running from a source checkout that hasn't been pip-installed).
     _FALLBACK_IMPORTS = {
-        "lepton":     ("tao_sdk.platforms.lepton", "LeptonHandler"),
         "brev":       ("tao_sdk.platforms.brev", "BrevHandler"),
         "docker":     ("tao_sdk.platforms.docker", "DockerHandler"),
         "local-docker": ("tao_sdk.platforms.docker", "DockerHandler"),  # alias
