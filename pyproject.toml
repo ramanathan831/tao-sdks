@@ -22,8 +22,12 @@ docker = ["docker>=6.0"]
 slurm = []
 # Kubernetes handler — uses the official kubernetes Python client.
 kubernetes = ["kubernetes>=28.0"]
+# Direct local Python execution; the interpreter itself lives in the user-provided venv.
+virtualenv = []
+# Optional TOML writer for VirtualEnvSDK config serialization.
+toml = ["tomli-w>=1.0"]
 # Convenience meta-extra.
-all = ["nvidia-tao-sdk[brev,docker,slurm,kubernetes]"]
+all = ["nvidia-tao-sdk[brev,docker,slurm,kubernetes,virtualenv,toml]"]
 dev = [
     "nvidia-tao-sdk[all]",
     "pytest>=7.0",

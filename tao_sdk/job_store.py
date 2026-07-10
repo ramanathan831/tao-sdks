@@ -169,6 +169,40 @@ class JobStore:
                 (status, _now(), job_id),
             )
 
+    def compare_and_set_job_status(
+        self,
+        job_id: str,
+        expected_statuses: tuple[str, ...],
+        status: str,
+    ) -> bool:
+        """Atomically update a job only while it has an expected status."""
+        if not expected_statuses:
+            raise ValueError("expected_statuses must not be empty")
+        placeholders = ", ".join("?" for _ in expected_statuses)
+        cursor = self._conn.execute(
+            f"""UPDATE jobs SET status = ?, updated_at = ?
+                WHERE job_id = ? AND status IN ({placeholders})""",
+            (status, _now(), job_id, *expected_statuses),
+        )
+        return cursor.rowcount == 1
+
+    def update_job_backend_id(
+        self, job_id: str, backend_job_id: str, status: str | None = None,
+    ) -> bool:
+        """Attach a backend process identifier after a pending launch starts."""
+        if status is None:
+            cursor = self._conn.execute(
+                "UPDATE jobs SET backend_job_id = ?, updated_at = ? WHERE job_id = ?",
+                (backend_job_id, _now(), job_id),
+            )
+        else:
+            cursor = self._conn.execute(
+                """UPDATE jobs SET backend_job_id = ?, status = ?, updated_at = ?
+                   WHERE job_id = ? AND status IN ('Pending', 'Running')""",
+                (backend_job_id, status, _now(), job_id),
+            )
+        return cursor.rowcount == 1
+
     def list_jobs(
         self, status: str | None = None, network_arch: str | None = None,
         action: str | None = None, limit: int | None = None,
