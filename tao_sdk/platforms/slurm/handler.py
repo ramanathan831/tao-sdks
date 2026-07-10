@@ -142,6 +142,7 @@ class SlurmHandler(BaseHandler):
 
         self._job_messages: dict[str, str] = {}
         self._jobs = self._load_state()
+        self._last_job_name_recovery_error: str | None = None
 
         logger.info(
             "SlurmHandler initialized for %s@%s with %d hostname(s)",
@@ -445,7 +446,11 @@ class SlurmHandler(BaseHandler):
                         unknown_age = time.time() - float(unknown_since)
                     except (TypeError, ValueError):
                         unknown_age = 0
-                    if unknown_age > SUBMISSION_RECOVERY_SECONDS:
+                    recovery_result = metadata.get("slurm_job_recovery_last_result")
+                    if (
+                        unknown_age > SUBMISSION_RECOVERY_SECONDS
+                        and recovery_result != "query_failed"
+                    ):
                         self._set_job_message(
                             job_id,
                             (
@@ -454,6 +459,15 @@ class SlurmHandler(BaseHandler):
                             ),
                         )
                         return "Error"
+                    if recovery_result == "query_failed":
+                        self._set_job_message(
+                            job_id,
+                            (
+                                "SLURM job id not confirmed yet; scheduler "
+                                "lookup is failing transiently, will retry"
+                            ),
+                        )
+                        return "Pending"
                     self._set_job_message(
                         job_id,
                         "SLURM job id not confirmed yet; recovering by job name",
@@ -1512,6 +1526,7 @@ class SlurmHandler(BaseHandler):
         exclude_slurm_job_ids: set[str] | None = None,
     ) -> str | None:
         exclude_slurm_job_ids = {str(j) for j in (exclude_slurm_job_ids or set()) if j}
+        self._last_job_name_recovery_error = None
         try:
             result = self._ssh(
                 (
@@ -1522,13 +1537,18 @@ class SlurmHandler(BaseHandler):
                 timeout=TIMEOUT_SECONDS,
             )
         except subprocess.TimeoutExpired:
+            self._last_job_name_recovery_error = "timeout"
             logger.warning("Timed out while recovering SLURM job by name %s", job_name)
             return None
         if result.returncode != 0:
+            self._last_job_name_recovery_error = (
+                (result.stderr or result.stdout or "").strip()
+                or f"return code {result.returncode}"
+            )
             logger.warning(
                 "Failed to recover SLURM job by name %s: %s",
                 job_name,
-                (result.stderr or result.stdout or "").strip(),
+                self._last_job_name_recovery_error,
             )
             return None
 
@@ -1580,10 +1600,26 @@ class SlurmHandler(BaseHandler):
             exclude_slurm_job_ids=failed_ids,
         )
         if not recovered_job_id:
+            if self._last_job_name_recovery_error:
+                metadata["slurm_job_recovery_last_result"] = "query_failed"
+                metadata["slurm_job_recovery_last_error"] = self._last_job_name_recovery_error
+                metadata["slurm_job_recovery_last_error_at"] = time.time()
+                metadata["message"] = (
+                    f"Could not recover SLURM job id for {job_name} because "
+                    f"scheduler lookup failed: {self._last_job_name_recovery_error}"
+                )
+            else:
+                metadata["slurm_job_recovery_last_result"] = "not_found"
+                metadata.pop("slurm_job_recovery_last_error", None)
+                metadata.pop("slurm_job_recovery_last_error_at", None)
+            self._save_state()
             return None
 
         metadata["slurm_job_id"] = recovered_job_id
         metadata.pop("submission_unknown_since", None)
+        metadata["slurm_job_recovery_last_result"] = "recovered"
+        metadata.pop("slurm_job_recovery_last_error", None)
+        metadata.pop("slurm_job_recovery_last_error_at", None)
         metadata["message"] = (
             f"Recovered SLURM job {recovered_job_id} for {job_name} by job name"
         )

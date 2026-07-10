@@ -11,6 +11,7 @@ for unit tests.
 from __future__ import annotations
 
 import subprocess
+import time
 
 import pytest
 
@@ -507,6 +508,63 @@ def test_sbatch_timeout_without_immediate_recovery_polls_by_name(monkeypatch, tm
     assert handler.get_tao_job_status(job_id) == "Running"
     assert handler._jobs[job_id]["slurm_job_id"] == "789"
     assert "submission_unknown_since" not in handler._jobs[job_id]
+
+
+def test_missing_slurm_id_query_failure_stays_pending_after_recovery_window(monkeypatch, tmp_path):
+    from tao_sdk.platforms.slurm import handler as slurm_handler
+
+    monkeypatch.setattr(slurm_handler, "STATE_PATH", tmp_path / "slurm_state.json")
+    handler = slurm_handler.SlurmHandler(
+        slurm_user="alice",
+        slurm_hostnames=["login01"],
+        base_results_dir="/lustre/fsw/tao",
+    )
+    job_id = "job-1"
+    job_name = handler.get_job_name(job_id)
+    handler._jobs[job_id] = {
+        "slurm_job_id": None,
+        "job_name": job_name,
+        "submission_unknown_since": time.time() - slurm_handler.SUBMISSION_RECOVERY_SECONDS - 1,
+    }
+
+    class Result:
+        returncode = 255
+        stdout = ""
+        stderr = "exec request failed on channel 0"
+
+    monkeypatch.setattr(handler, "_ssh", lambda *args, **kwargs: Result())
+
+    assert handler.get_tao_job_status(job_id) == "Pending"
+    assert handler._jobs[job_id]["slurm_job_recovery_last_result"] == "query_failed"
+    assert "exec request failed" in handler._jobs[job_id]["slurm_job_recovery_last_error"]
+
+
+def test_missing_slurm_id_not_found_errors_after_recovery_window(monkeypatch, tmp_path):
+    from tao_sdk.platforms.slurm import handler as slurm_handler
+
+    monkeypatch.setattr(slurm_handler, "STATE_PATH", tmp_path / "slurm_state.json")
+    handler = slurm_handler.SlurmHandler(
+        slurm_user="alice",
+        slurm_hostnames=["login01"],
+        base_results_dir="/lustre/fsw/tao",
+    )
+    job_id = "job-1"
+    job_name = handler.get_job_name(job_id)
+    handler._jobs[job_id] = {
+        "slurm_job_id": None,
+        "job_name": job_name,
+        "submission_unknown_since": time.time() - slurm_handler.SUBMISSION_RECOVERY_SECONDS - 1,
+    }
+
+    class Result:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    monkeypatch.setattr(handler, "_ssh", lambda *args, **kwargs: Result())
+
+    assert handler.get_tao_job_status(job_id) == "Error"
+    assert handler._jobs[job_id]["slurm_job_recovery_last_result"] == "not_found"
 
 
 def test_sbatch_timeout_does_not_fail_over_to_second_login(monkeypatch):
