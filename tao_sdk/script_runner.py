@@ -592,7 +592,8 @@ def run(specs: dict, job_id: str, command: str, inputs: dict,
         upload_excludes: Patterns to exclude from upload.
         mount_path: If set, use Lustre/NFS mount instead of downloading.
     """
-    results_dir = f"/results/{job_id}"
+    results_root, results_kind = _resolve_results_root(job_id)
+    results_dir = results_root if results_kind == "mount" else f"/results/{job_id}"
     os.makedirs(results_dir, exist_ok=True)
 
     # Phase 1: Download inputs and rewrite spec paths
@@ -748,7 +749,6 @@ def run(specs: dict, job_id: str, command: str, inputs: dict,
     # the agent's concern). Auto-fill any model-natural relative defaults
     # like cosmos-rl's ``output_dir: "output"``. Agent URIs / absolute paths
     # are preserved.
-    results_root, results_kind = _resolve_results_root(job_id)
     _autofill_output_destinations(specs, None, output_keys, results_root)
 
     # Three branches:
@@ -758,17 +758,24 @@ def run(specs: dict, job_id: str, command: str, inputs: dict,
     output_remote_map = {}
     for spec_key, output_cfg in output_keys.items():
         remote_path = _get_nested(specs, spec_key)
+        output_type = output_cfg.get("type", "folder") if isinstance(output_cfg, dict) else "folder"
         if remote_path and _is_remote(remote_path):
             if mount_path:
                 local_path = _s3_to_lustre(remote_path, mount_path)
             else:
                 local_path = os.path.join(results_dir, spec_key.replace(".", "_"))
-            os.makedirs(local_path, exist_ok=True)
+            if output_type == "folder":
+                os.makedirs(local_path, exist_ok=True)
+            else:
+                os.makedirs(os.path.dirname(local_path), exist_ok=True)
             output_remote_map[local_path] = remote_path
             _set_nested(specs, spec_key, local_path)
         elif isinstance(remote_path, str) and remote_path.startswith("/"):
             local_path = remote_path
-            os.makedirs(local_path, exist_ok=True)
+            if output_type == "folder":
+                os.makedirs(local_path, exist_ok=True)
+            else:
+                os.makedirs(os.path.dirname(local_path), exist_ok=True)
             _set_nested(specs, spec_key, local_path)
         else:
             raise RuntimeError(
@@ -844,7 +851,8 @@ def run_args(args_dict: dict, job_id: str, command: str, inputs: dict,
         upload_excludes: Patterns to exclude from upload.
         mount_path: If set, use Lustre/NFS mount for S3 paths.
     """
-    results_dir = f"/results/{job_id}"
+    results_root, results_kind = _resolve_results_root(job_id)
+    results_dir = results_root if results_kind == "mount" else f"/results/{job_id}"
     os.makedirs(results_dir, exist_ok=True)
 
     # Phase 1: Download inputs and rewrite arg values to local paths
@@ -945,7 +953,6 @@ def run_args(args_dict: dict, job_id: str, command: str, inputs: dict,
         output_keys_args = {}
 
     # Auto-fill relative defaults using the runtime-resolved destination.
-    results_root, results_kind = _resolve_results_root(job_id)
     _autofill_output_destinations(None, args_dict, output_keys_args, results_root)
 
     # Three branches mirror run(): remote URI → upload; absolute → direct; else defensive.
@@ -1028,7 +1035,8 @@ def run_passthrough(inputs: dict | None, command: str, outputs: list | None,
     outputs = outputs or []
     upload_excludes = upload_excludes or []
 
-    results_dir = f"/results/{job_id}"
+    results_root, results_kind = _resolve_results_root(job_id)
+    results_dir = results_root if results_kind == "mount" else f"/results/{job_id}"
     os.makedirs(results_dir, exist_ok=True)
 
     # 1. Download inputs by URI scheme
@@ -1062,7 +1070,6 @@ def run_passthrough(inputs: dict | None, command: str, outputs: list | None,
     # 3. Upload outputs (passthrough only uploads when results_root resolves
     # to S3 — mount/ephemeral paths are already where the user's command
     # wrote them, so there's nothing to copy).
-    results_root, results_kind = _resolve_results_root(job_id)
     uploaded = 0
     if results_kind == "s3":
         for path in outputs:
