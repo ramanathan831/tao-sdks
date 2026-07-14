@@ -58,6 +58,24 @@ class TestJobCRUD:
         assert job["status"] == "Running"
         assert job["last_epoch"] == 5
 
+    def test_compare_and_set_status_only_matches_expected_state(self, store):
+        store.create_job("j-1", "clip", "train", "ws-1")
+
+        assert store.compare_and_set_job_status("j-1", ("Pending",), "Running")
+        assert not store.compare_and_set_job_status("j-1", ("Pending",), "Canceled")
+        assert store.get_job("j-1")["status"] == "Running"
+
+    def test_backend_registration_does_not_overwrite_terminal_status(self, store):
+        store.create_job("j-1", "clip", "train", "ws-1")
+
+        assert store.update_job_backend_id("j-1", "1234", status="Running")
+        assert store.compare_and_set_job_status("j-1", ("Running",), "Canceled")
+        assert not store.update_job_backend_id("j-1", "5678", status="Running")
+
+        job = store.get_job("j-1")
+        assert job["backend_job_id"] == "1234"
+        assert job["status"] == "Canceled"
+
     def test_list_jobs(self, store):
         store.create_job("j-1", "clip", "train", "ws-1")
         store.create_job("j-2", "cosmos-rl", "train", "ws-1")
@@ -84,6 +102,28 @@ class TestJobCRUD:
         job = store.get_job("j-1")
         stored_specs = json.loads(job["specs"])
         assert stored_specs["train"]["num_epochs"] == 10
+
+    def test_create_job_rejects_non_dictionary_specs(self, store):
+        with pytest.raises(TypeError, match="dictionary or None"):
+            store.create_job("j-1", "clip", "train", "ws-1", specs=[])
+
+    def test_create_job_rejects_non_finite_specs(self, store):
+        with pytest.raises(ValueError):
+            store.create_job(
+                "j-1", "clip", "train", "ws-1", specs={"lr": float("nan")}
+            )
+
+    def test_create_job_rejects_non_string_nested_spec_keys(self, store):
+        with pytest.raises(TypeError, match="mapping keys must be strings"):
+            store.create_job(
+                "j-1",
+                "clip",
+                "train",
+                "ws-1",
+                specs={"labels": {1: "integer", "1": "string"}},
+            )
+
+        assert store.get_job("j-1") is None
 
     def test_create_job_insert_or_replace(self, store):
         store.create_job("j-1", "clip", "train", "ws-1", status="Pending")

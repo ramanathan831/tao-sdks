@@ -1095,9 +1095,14 @@ def run_passthrough(inputs: dict | None, command: str, outputs: list | None,
 # Public entrypoint builder
 # ---------------------------------------------------------------------------
 
-_DEFAULT_INSTALL_DEPS = (
-    "fsspec>=2024.6.0 's3fs>=2024.6.0' toml pandas pyyaml huggingface_hub"
-)
+_DEFAULT_INSTALL_DEPS = shlex.join((
+    "fsspec>=2024.6.0",
+    "s3fs>=2024.6.0",
+    "toml",
+    "pandas",
+    "pyyaml",
+    "huggingface_hub",
+))
 
 
 def _resolve_results_root(job_id: str) -> tuple[str, str]:
@@ -1223,28 +1228,75 @@ def build_entrypoint(
     ``huggingface_hub``) are pip-installed at the top of the command.
     ``tao_sdk`` itself is NOT installed — this module is inlined.
     """
+    # Keep this import local: the file is also executed inside containers where
+    # the SDK package itself is intentionally not installed.
+    from tao_sdk.spec_serialization import normalize_data, normalize_specs
+
     if specs is not None and args is not None:
         raise ValueError("Pass either `specs` or `args`, not both.")
 
+    normalized_outputs = normalize_data(
+        outputs if outputs is not None else ([] if specs is None and args is None else {}),
+        root="outputs",
+    )
+
     if specs is not None:
+        if not isinstance(config_format, str):
+            raise TypeError("config_format must be one of: json, yaml, toml")
+        config_format = config_format.lower()
+        if config_format not in {"json", "yaml", "toml"}:
+            raise ValueError("config_format must be one of: json, yaml, toml")
         mode = "config"
-        payload = json.dumps(specs)
+        normalized_payload = normalize_specs(specs)
+        if config_format == "toml":
+            # The runtime fills declared output paths before writing the TOML
+            # file. Probe a copy with only those null placeholders replaced so
+            # unrelated nulls still fail at entrypoint construction time.
+            toml_probe = json.loads(json.dumps(normalized_payload, allow_nan=False))
+            output_keys = (
+                list(normalized_outputs)
+                if isinstance(normalized_outputs, (dict, list))
+                else []
+            )
+            if not all(isinstance(key, str) for key in output_keys):
+                raise TypeError("outputs must declare string spec paths")
+            _autofill_output_destinations(
+                toml_probe,
+                None,
+                normalized_outputs,
+                "/tmp/tao-results",
+            )
+            normalize_specs(toml_probe, allow_none=False)
     elif args is not None:
         mode = "args"
-        payload = json.dumps(args)
+        normalized_payload = normalize_data(args, root="args")
     else:
         mode = "passthrough"
-        payload = "{}"  # script_runner.main() requires --specs even in passthrough
+        normalized_payload = {}
+    payload = json.dumps(normalized_payload, allow_nan=False)
 
     runner_source = Path(__file__).read_text(encoding="utf-8")
     runner_b64 = base64.b64encode(runner_source.encode("utf-8")).decode("ascii")
 
-    inputs_json = json.dumps(inputs or {})
-    outputs_json = json.dumps(
-        outputs if outputs is not None else ([] if mode == "passthrough" else {})
+    inputs_json = json.dumps(
+        normalize_data(
+            {} if inputs is None else inputs,
+            root="inputs",
+        ),
+        allow_nan=False,
     )
-    excludes_json = json.dumps(upload_excludes or [])
-    flags_json = json.dumps(flags or [])
+    outputs_json = json.dumps(normalized_outputs, allow_nan=False)
+    excludes_json = json.dumps(
+        normalize_data(
+            [] if upload_excludes is None else upload_excludes,
+            root="upload_excludes",
+        ),
+        allow_nan=False,
+    )
+    flags_json = json.dumps(
+        normalize_data([] if flags is None else flags, root="flags"),
+        allow_nan=False,
+    )
 
     cli = [
         "python /tmp/_tao_runner.py",

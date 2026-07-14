@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from tao_sdk.checkpoints import build_checkpoint_candidate, select_checkpoint_path
+from tao_sdk.spec_serialization import normalize_specs
 
 logger = logging.getLogger(__name__)
 
@@ -128,6 +129,11 @@ class JobStore:
         created_at: str | None = None,
     ) -> None:
         """Insert a new job record."""
+        normalized_specs = normalize_specs(specs)
+        serialized_specs = json.dumps(
+            normalized_specs,
+            allow_nan=False,
+        )
         now = created_at or _now()
         self._conn.execute(
             """INSERT OR REPLACE INTO jobs
@@ -140,7 +146,7 @@ class JobStore:
             (
                 job_id, network_arch, action, workspace_id, backend_type,
                 backend_job_id, status, parent_job_id, image,
-                json.dumps(specs or {}),
+                serialized_specs,
                 results_dir, local_results_dir, base_checkpoint,
                 plan_id, step_id,
                 now, now,
@@ -168,6 +174,40 @@ class JobStore:
                 "UPDATE jobs SET status = ?, updated_at = ? WHERE job_id = ?",
                 (status, _now(), job_id),
             )
+
+    def compare_and_set_job_status(
+        self,
+        job_id: str,
+        expected_statuses: tuple[str, ...],
+        status: str,
+    ) -> bool:
+        """Atomically update a job only while it has an expected status."""
+        if not expected_statuses:
+            raise ValueError("expected_statuses must not be empty")
+        placeholders = ", ".join("?" for _ in expected_statuses)
+        cursor = self._conn.execute(
+            f"""UPDATE jobs SET status = ?, updated_at = ?
+                WHERE job_id = ? AND status IN ({placeholders})""",
+            (status, _now(), job_id, *expected_statuses),
+        )
+        return cursor.rowcount == 1
+
+    def update_job_backend_id(
+        self, job_id: str, backend_job_id: str, status: str | None = None,
+    ) -> bool:
+        """Attach a backend process identifier after a pending launch starts."""
+        if status is None:
+            cursor = self._conn.execute(
+                "UPDATE jobs SET backend_job_id = ?, updated_at = ? WHERE job_id = ?",
+                (backend_job_id, _now(), job_id),
+            )
+        else:
+            cursor = self._conn.execute(
+                """UPDATE jobs SET backend_job_id = ?, status = ?, updated_at = ?
+                   WHERE job_id = ? AND status IN ('Pending', 'Running')""",
+                (backend_job_id, status, _now(), job_id),
+            )
+        return cursor.rowcount == 1
 
     def list_jobs(
         self, status: str | None = None, network_arch: str | None = None,
