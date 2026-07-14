@@ -1095,9 +1095,14 @@ def run_passthrough(inputs: dict | None, command: str, outputs: list | None,
 # Public entrypoint builder
 # ---------------------------------------------------------------------------
 
-_DEFAULT_INSTALL_DEPS = (
-    "fsspec>=2024.6.0 's3fs>=2024.6.0' toml pandas pyyaml huggingface_hub"
-)
+_DEFAULT_INSTALL_DEPS = shlex.join((
+    "fsspec>=2024.6.0",
+    "s3fs>=2024.6.0",
+    "toml",
+    "pandas",
+    "pyyaml",
+    "huggingface_hub",
+))
 
 
 def _resolve_results_root(job_id: str) -> tuple[str, str]:

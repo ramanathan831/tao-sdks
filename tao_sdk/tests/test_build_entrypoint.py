@@ -17,6 +17,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -121,6 +122,35 @@ def test_pip_install_line_present():
     assert "fsspec>=2024.6.0" in ep["command"]
     assert "s3fs>=2024.6.0" in ep["command"]
     assert "huggingface_hub" in ep["command"]
+
+
+def test_pip_install_constraints_are_shell_safe(tmp_path):
+    install_line = build_entrypoint(command="x")["command"].splitlines()[0]
+    captured_args = tmp_path / "pip-args.txt"
+    fake_pip = (
+        "pip() { printf '%s\\n' \"$@\" > "
+        f"{shlex.quote(str(captured_args))}; }}\n"
+    )
+
+    result = subprocess.run(
+        ["bash", "-c", fake_pip + install_line],
+        cwd=tmp_path,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert captured_args.read_text(encoding="utf-8").splitlines() == [
+        "install",
+        "fsspec>=2024.6.0",
+        "s3fs>=2024.6.0",
+        "toml",
+        "pandas",
+        "pyyaml",
+        "huggingface_hub",
+    ]
+    assert not (tmp_path / "=2024.6.0").exists()
 
 
 # ---------------------------------------------------------------------------
