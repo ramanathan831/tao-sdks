@@ -15,6 +15,7 @@ import venv
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from tao_sdk.platforms.virtualenv import VirtualEnvSDK
@@ -175,6 +176,75 @@ print(Path(sys.argv[1]).read_text(encoding="utf-8"), flush=True)
     assert "enabled: true" in logs
 
 
+def test_submission_normalizes_and_persists_specs_without_mutating_caller(
+    sdk, tmp_path,
+):
+    script = _write_script(tmp_path, "print('normalized', flush=True)\n")
+    specs = {
+        "train": {
+            "epochs": np.int64(3),
+            "lr": np.float64(0.125),
+            "shape": np.array([16, 32]),
+            "data_path": tmp_path / "data",
+        },
+        "results_dir": "caller-value",
+    }
+
+    job = sdk.create_python_job(
+        script=script,
+        specs=specs,
+        config_format="json",
+        outputs={"results_dir": {"type": "folder"}},
+        gpu_count=0,
+    )
+    assert _wait_for_terminal(sdk, job.id).status == "Complete"
+
+    entry = sdk.get_job(job.id)
+    stored = json.loads(entry["specs"])
+    config_path = Path(entry["local_results_dir"]).parent / "spec" / "spec.json"
+    assert json.loads(config_path.read_text(encoding="utf-8")) == stored
+    assert stored["train"] == {
+        "epochs": 3,
+        "lr": 0.125,
+        "shape": [16, 32],
+        "data_path": str(tmp_path / "data"),
+    }
+    assert stored["results_dir"] == str(
+        Path(entry["local_results_dir"]) / "results_dir"
+    )
+    assert isinstance(specs["train"]["epochs"], np.integer)
+    assert isinstance(specs["train"]["shape"], np.ndarray)
+    assert specs["results_dir"] == "caller-value"
+
+
+def test_toml_output_null_is_routed_before_serialization(sdk, tmp_path):
+    try:
+        import tomllib
+    except ImportError:  # Python 3.10
+        import tomli as tomllib
+
+    script = _write_script(tmp_path, "print('routed toml', flush=True)\n")
+    specs = {"results_dir": None}
+
+    job = sdk.create_python_job(
+        script=script,
+        specs=specs,
+        config_format="toml",
+        outputs={"results_dir": {"type": "folder"}},
+        gpu_count=0,
+    )
+
+    assert _wait_for_terminal(sdk, job.id).status == "Complete"
+    entry = sdk.get_job(job.id)
+    expected_output = str(Path(entry["local_results_dir"]) / "results_dir")
+    config_path = Path(entry["local_results_dir"]).parent / "spec" / "spec.toml"
+    assert tomllib.loads(config_path.read_text(encoding="utf-8")) == {
+        "results_dir": expected_output,
+    }
+    assert json.loads(entry["specs"])["results_dir"] == expected_output
+    assert specs["results_dir"] is None
+
+
 def test_remote_declared_input_is_rejected_before_launch(sdk, tmp_path):
     script = _write_script(tmp_path, "print('must not run')\n")
     specs = {
@@ -266,6 +336,111 @@ def test_gpu_ids_are_explicit_and_count_must_match(sdk, tmp_path):
     job = sdk.create_python_job(script=script, gpu_count=2, gpu_ids="3,5")
     assert _wait_for_terminal(sdk, job.id).status == "Complete"
     assert sdk.get_job_logs(job.id).strip() == "3,5"
+
+
+def test_gpu_ids_accept_integral_scalar_types():
+    assert VirtualEnvSDK._validate_gpu_request(
+        2, [np.int64(3), np.uint32(5)]
+    ) == [3, 5]
+
+
+@pytest.mark.parametrize(
+    "gpu_id",
+    [True, False, 1.0, 1.5, np.float64(2.0), "1.5"],
+)
+def test_gpu_ids_reject_bool_and_non_integral_values(gpu_id):
+    with pytest.raises(ValueError, match="non-negative integers"):
+        VirtualEnvSDK._validate_gpu_request(1, [gpu_id])
+
+
+@pytest.mark.parametrize("specs", [[], (), "", 0, False])
+def test_non_dictionary_specs_are_rejected_without_job_artifacts(
+    sdk, tmp_path, specs,
+):
+    script = _write_script(tmp_path, "print('must not launch')\n")
+    before = set(sdk.jobs_dir.iterdir())
+
+    with pytest.raises(TypeError, match="dictionary or None"):
+        sdk.create_python_job(script=script, specs=specs, gpu_count=0)
+
+    assert set(sdk.jobs_dir.iterdir()) == before
+
+
+def test_output_routing_failure_removes_job_artifacts(sdk, tmp_path):
+    script = _write_script(tmp_path, "print('must not launch')\n")
+    before = set(sdk.jobs_dir.iterdir())
+
+    with pytest.raises(ValueError, match="missing list element"):
+        sdk.create_python_job(
+            script=script,
+            specs={"items": []},
+            outputs={"items[0].path": {"type": "folder"}},
+            gpu_count=0,
+        )
+
+    assert set(sdk.jobs_dir.iterdir()) == before
+    assert sdk.list_jobs() == []
+
+
+def test_spec_write_failure_removes_job_artifacts(sdk, tmp_path, monkeypatch):
+    script = _write_script(tmp_path, "print('must not launch')\n")
+    before = set(sdk.jobs_dir.iterdir())
+
+    def fail_write(*_args, **_kwargs):
+        raise OSError("disk unavailable")
+
+    monkeypatch.setattr(sdk, "_write_spec", fail_write)
+    with pytest.raises(OSError, match="disk unavailable"):
+        sdk.create_python_job(script=script, gpu_count=0)
+
+    assert set(sdk.jobs_dir.iterdir()) == before
+    assert sdk.list_jobs() == []
+
+
+def test_wrapper_write_failure_removes_job_artifacts(sdk, tmp_path, monkeypatch):
+    script = _write_script(tmp_path, "print('must not launch')\n")
+    before = set(sdk.jobs_dir.iterdir())
+    real_write_text = Path.write_text
+
+    def fail_wrapper_write(path, *args, **kwargs):
+        if path.name == "launch_job.py":
+            raise OSError("wrapper disk unavailable")
+        return real_write_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", fail_wrapper_write)
+
+    with pytest.raises(OSError, match="wrapper disk unavailable"):
+        sdk.create_python_job(script=script, gpu_count=0)
+
+    assert set(sdk.jobs_dir.iterdir()) == before
+    assert sdk.list_jobs() == []
+
+
+def test_store_creation_failure_removes_job_artifacts(sdk, tmp_path, monkeypatch):
+    script = _write_script(tmp_path, "print('must not launch')\n")
+    before = set(sdk.jobs_dir.iterdir())
+
+    def fail_create_job(*args, **kwargs):
+        raise RuntimeError("database unavailable before insert")
+
+    monkeypatch.setattr(sdk._store, "create_job", fail_create_job)
+
+    with pytest.raises(RuntimeError, match="database unavailable before insert"):
+        sdk.create_python_job(script=script, gpu_count=0)
+
+    assert set(sdk.jobs_dir.iterdir()) == before
+    assert sdk.list_jobs() == []
+
+
+def test_invalid_format_is_rejected_without_job_artifacts(sdk, tmp_path):
+    script = _write_script(tmp_path, "print('must not launch')\n")
+    before = set(sdk.jobs_dir.iterdir())
+
+    with pytest.raises(ValueError, match="config_format"):
+        sdk.create_python_job(script=script, config_format="ini", gpu_count=0)
+
+    assert set(sdk.jobs_dir.iterdir()) == before
+    assert sdk.list_jobs() == []
 
 
 def test_completed_job_is_available_from_persistent_store(real_venv, tmp_path):

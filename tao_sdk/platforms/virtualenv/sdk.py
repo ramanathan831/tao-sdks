@@ -11,12 +11,13 @@ signal delivery, and the selected interpreter deterministic.
 
 from __future__ import annotations
 
-import copy
 import json
 import logging
+import operator
 import os
 import re
 import signal
+import shutil
 import subprocess
 import threading
 import time
@@ -28,6 +29,7 @@ from urllib.parse import urlsplit
 
 from tao_sdk.job_store import JobStore
 from tao_sdk.models import Job, JobStatus
+from tao_sdk.spec_serialization import normalize_specs
 
 logger = logging.getLogger(__name__)
 
@@ -440,13 +442,10 @@ class VirtualEnvSDK:
         normalized_env = self._validate_env_vars(env_vars)
         normalized_hooks = self._validate_hooks(hooks)
         excludes = self._validate_string_sequence(upload_excludes, "upload_excludes")
-        spec_copy = copy.deepcopy(specs or {})
-        if not isinstance(spec_copy, dict):
-            raise TypeError("specs must be a nested dictionary")
-        try:
-            json.dumps(spec_copy)
-        except (TypeError, ValueError) as exc:
-            raise TypeError("specs must contain JSON-serializable values") from exc
+        normalized_format = self._validate_config_format(config_format)
+        # Output placeholders may be null until _route_outputs replaces them.
+        # _write_spec performs the final format-specific validation afterward.
+        spec_copy = normalize_specs(specs)
 
         self._validate_local_inputs(spec_copy, inputs)
 
@@ -455,12 +454,7 @@ class VirtualEnvSDK:
         spec_dir = job_dir / "spec"
         results_dir = job_dir / "results"
         logs_dir = job_dir / "logs"
-        for path in (spec_dir, results_dir, logs_dir):
-            path.mkdir(parents=True, exist_ok=False if path == spec_dir else True)
-
-        routed_outputs = self._route_outputs(spec_copy, outputs, results_dir)
-        config_path = spec_dir / f"spec.{config_format.lower()}"
-        self._write_spec(config_path, spec_copy, config_format)
+        config_path = spec_dir / f"spec.{normalized_format}"
 
         placeholders = {
             "config_path": str(config_path),
@@ -474,7 +468,19 @@ class VirtualEnvSDK:
         launcher_record_path = job_dir / "launcher_status.json"
         start_gate_path = job_dir / "start_authorized"
         cancel_path = job_dir / "cancel_requested"
-        wrapper_path.write_text(_JOB_WRAPPER_SOURCE, encoding="utf-8")
+        job_dir_created = False
+        try:
+            job_dir.mkdir(parents=True, exist_ok=False)
+            job_dir_created = True
+            for path in (spec_dir, results_dir, logs_dir):
+                path.mkdir()
+            routed_outputs = self._route_outputs(spec_copy, outputs, results_dir)
+            self._write_spec(config_path, spec_copy, normalized_format)
+            wrapper_path.write_text(_JOB_WRAPPER_SOURCE, encoding="utf-8")
+        except BaseException:
+            if job_dir_created:
+                shutil.rmtree(job_dir, ignore_errors=True)
+            raise
         launcher_argv = [
             str(self.python_path),
             str(wrapper_path),
@@ -530,6 +536,7 @@ class VirtualEnvSDK:
             "gpu_count": gpu_count,
             "gpu_ids": normalized_gpu_ids,
         }
+        job_record_created = False
         try:
             with self._lock:
                 self._store.create_job(
@@ -545,15 +552,19 @@ class VirtualEnvSDK:
                     results_dir=str(results_dir),
                     local_results_dir=str(results_dir),
                 )
+                job_record_created = True
                 self._write_metadata(job_dir, metadata)
         except BaseException:
-            try:
-                with self._lock:
-                    self._store.compare_and_set_job_status(
-                        job_id, ("Pending", "Running"), "Error"
-                    )
-            except Exception:
-                logger.exception("Failed to mark pending launch %s as Error", job_id)
+            if job_record_created:
+                try:
+                    with self._lock:
+                        self._store.compare_and_set_job_status(
+                            job_id, ("Pending", "Running"), "Error"
+                        )
+                except Exception:
+                    logger.exception("Failed to mark pending launch %s as Error", job_id)
+            else:
+                shutil.rmtree(job_dir, ignore_errors=True)
             raise
 
         process = None
@@ -769,10 +780,22 @@ class VirtualEnvSDK:
             raw_ids = list(gpu_ids)
         else:
             raise TypeError("gpu_ids must be a sequence of integers or a comma-separated string")
-        try:
-            normalized = [int(device_id) for device_id in raw_ids]
-        except (TypeError, ValueError) as exc:
-            raise ValueError("gpu_ids must contain non-negative integers") from exc
+        normalized = []
+        for device_id in raw_ids:
+            if isinstance(device_id, bool):
+                raise ValueError("gpu_ids must contain non-negative integers")
+            if isinstance(device_id, str):
+                token = device_id.strip()
+                if not re.fullmatch(r"[+-]?\d+", token):
+                    raise ValueError("gpu_ids must contain non-negative integers")
+                normalized.append(int(token))
+                continue
+            try:
+                normalized.append(operator.index(device_id))
+            except TypeError as exc:
+                raise ValueError(
+                    "gpu_ids must contain non-negative integers"
+                ) from exc
         if any(device_id < 0 for device_id in normalized):
             raise ValueError("gpu_ids must contain non-negative integers")
         if len(set(normalized)) != len(normalized):
@@ -834,10 +857,14 @@ class VirtualEnvSDK:
 
     @staticmethod
     def _write_spec(config_path: Path, specs: dict, config_format: str) -> None:
-        config_format = config_format.lower()
+        config_format = VirtualEnvSDK._validate_config_format(config_format)
+        specs = normalize_specs(specs, allow_none=config_format != "toml")
         if config_format == "json":
             config_path.write_text(
-                json.dumps(specs, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+                json.dumps(
+                    specs, indent=2, sort_keys=True, allow_nan=False
+                ) + "\n",
+                encoding="utf-8",
             )
             return
         if config_format == "yaml":
@@ -845,21 +872,27 @@ class VirtualEnvSDK:
             config_path.write_text(yaml.safe_dump(specs, sort_keys=False), encoding="utf-8")
             return
         if config_format == "toml":
-            try:
-                import tomli_w
-            except ImportError:
-                try:
-                    import toml
-                except ImportError as exc:
-                    raise RuntimeError(
-                        "TOML spec serialization requires an optional writer. "
-                        "Install 'nvidia-tao-sdk[toml]' or use config_format='json'/'yaml'."
-                    ) from exc
-                config_path.write_text(toml.dumps(specs), encoding="utf-8")
-            else:
-                config_path.write_text(tomli_w.dumps(specs), encoding="utf-8")
+            import tomli_w
+
+            config_path.write_text(tomli_w.dumps(specs), encoding="utf-8")
             return
-        raise ValueError("config_format must be one of: json, yaml, toml")
+
+    @staticmethod
+    def _validate_config_format(config_format: str) -> str:
+        if not isinstance(config_format, str):
+            raise TypeError("config_format must be one of: json, yaml, toml")
+        normalized = config_format.lower()
+        if normalized not in {"json", "yaml", "toml"}:
+            raise ValueError("config_format must be one of: json, yaml, toml")
+        if normalized == "toml":
+            try:
+                import tomli_w  # noqa: F401
+            except ImportError as exc:
+                raise RuntimeError(
+                    "TOML spec serialization requires an optional writer. "
+                    "Install 'nvidia-tao-sdk[toml]' or use config_format='json'/'yaml'."
+                ) from exc
+        return normalized
 
     @staticmethod
     def _render_arg(token: str, placeholders: dict[str, str]) -> str:

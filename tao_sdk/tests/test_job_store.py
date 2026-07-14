@@ -103,6 +103,28 @@ class TestJobCRUD:
         stored_specs = json.loads(job["specs"])
         assert stored_specs["train"]["num_epochs"] == 10
 
+    def test_create_job_rejects_non_dictionary_specs(self, store):
+        with pytest.raises(TypeError, match="dictionary or None"):
+            store.create_job("j-1", "clip", "train", "ws-1", specs=[])
+
+    def test_create_job_rejects_non_finite_specs(self, store):
+        with pytest.raises(ValueError):
+            store.create_job(
+                "j-1", "clip", "train", "ws-1", specs={"lr": float("nan")}
+            )
+
+    def test_create_job_rejects_non_string_nested_spec_keys(self, store):
+        with pytest.raises(TypeError, match="mapping keys must be strings"):
+            store.create_job(
+                "j-1",
+                "clip",
+                "train",
+                "ws-1",
+                specs={"labels": {1: "integer", "1": "string"}},
+            )
+
+        assert store.get_job("j-1") is None
+
     def test_create_job_insert_or_replace(self, store):
         store.create_job("j-1", "clip", "train", "ws-1", status="Pending")
         store.create_job("j-1", "clip", "train", "ws-1",

@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from tao_sdk.checkpoints import build_checkpoint_candidate, select_checkpoint_path
+from tao_sdk.spec_serialization import normalize_specs
 
 logger = logging.getLogger(__name__)
 
@@ -128,6 +129,11 @@ class JobStore:
         created_at: str | None = None,
     ) -> None:
         """Insert a new job record."""
+        normalized_specs = normalize_specs(specs)
+        serialized_specs = json.dumps(
+            normalized_specs,
+            allow_nan=False,
+        )
         now = created_at or _now()
         self._conn.execute(
             """INSERT OR REPLACE INTO jobs
@@ -140,7 +146,7 @@ class JobStore:
             (
                 job_id, network_arch, action, workspace_id, backend_type,
                 backend_job_id, status, parent_job_id, image,
-                json.dumps(specs or {}),
+                serialized_specs,
                 results_dir, local_results_dir, base_checkpoint,
                 plan_id, step_id,
                 now, now,
