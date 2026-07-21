@@ -18,10 +18,10 @@ that needs direct API access.
 
 from tao_sdk.job_store import JobStore
 from tao_sdk.models import Checkpoint, CredentialError, Job, JobStatus
-from tao_sdk.platforms.protocol import PythonScriptSDK
+from tao_sdk.platforms.protocol import ArtifactCleanupSDK, PythonScriptSDK
 from tao_sdk.platforms.virtualenv import VirtualEnvSDK
 
 __all__ = [
     "Job", "JobStatus", "Checkpoint", "CredentialError", "JobStore",
-    "PythonScriptSDK", "VirtualEnvSDK",
+    "ArtifactCleanupSDK", "PythonScriptSDK", "VirtualEnvSDK",
 ]

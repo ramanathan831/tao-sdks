@@ -14,10 +14,12 @@ import time
 import venv
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
 
+from tao_sdk.job_store import JobStore
 from tao_sdk.platforms.virtualenv import VirtualEnvSDK
 
 
@@ -78,6 +80,98 @@ def test_package_exports_python_script_capability():
 
     assert ExportedSDK is VirtualEnvSDK
     assert PlatformCapability is PythonScriptSDK
+
+
+def test_default_state_and_jobs_are_stable_across_working_directories(
+    real_venv, tmp_path, monkeypatch,
+):
+    state_root = tmp_path / "sdk-state"
+    first_cwd = tmp_path / "first-cwd"
+    second_cwd = tmp_path / "second-cwd"
+    first_cwd.mkdir()
+    second_cwd.mkdir()
+    monkeypatch.setenv("TAO_SDK_STATE_DIR", str(state_root))
+
+    monkeypatch.chdir(first_cwd)
+    first = VirtualEnvSDK(real_venv)
+    first._store.create_job(
+        "job-stable",
+        "",
+        "train",
+        "local",
+        backend_type="virtualenv",
+        status="Complete",
+    )
+
+    monkeypatch.chdir(second_cwd)
+    second = VirtualEnvSDK(real_venv)
+    try:
+        assert first.work_dir == state_root / "virtualenv"
+        assert second.work_dir == first.work_dir
+        assert [job["job_id"] for job in second.list_jobs()] == ["job-stable"]
+    finally:
+        first._store.close()
+        second._store.close()
+
+
+def test_default_state_merges_legacy_virtualenv_database(
+    real_venv, tmp_path, monkeypatch,
+):
+    state_root = tmp_path / "sdk-state"
+    stable_db = state_root / "virtualenv" / "tao_session.db"
+    stable_db.parent.mkdir(parents=True)
+    stable = JobStore(stable_db)
+    stable.create_job(
+        "shared-job", "clip", "train", "local",
+        backend_type="virtualenv", status="Running",
+    )
+    stable.add_checkpoint(
+        "shared-job", "/stable/shared/epoch-1.pt", epoch=1
+    )
+    stable.close()
+
+    legacy_cwd = tmp_path / "legacy-cwd"
+    legacy_db = legacy_cwd / ".tao" / "virtualenv" / "tao_session.db"
+    legacy_db.parent.mkdir(parents=True)
+    legacy = JobStore(legacy_db)
+    legacy.create_job(
+        "shared-job", "clip", "train", "local",
+        backend_type="virtualenv", status="Error",
+    )
+    legacy.add_checkpoint(
+        "shared-job", "/legacy/shared/must-not-merge.pt", epoch=99
+    )
+    legacy.create_job(
+        "legacy-job", "clip", "train", "local",
+        backend_type="virtualenv", backend_job_id="4242",
+        status="Complete", local_results_dir="/legacy/results/legacy-job",
+    )
+    legacy.add_checkpoint(
+        "legacy-job", "/legacy/results/legacy-job/epoch-2.pt", epoch=2
+    )
+    legacy.close()
+
+    monkeypatch.setenv("TAO_SDK_STATE_DIR", str(state_root))
+    monkeypatch.chdir(legacy_cwd)
+    migrated = VirtualEnvSDK(real_venv)
+    try:
+        assert migrated._store.get_job("shared-job")["status"] == "Running"
+        assert [
+            checkpoint["path"]
+            for checkpoint in migrated._store.get_checkpoints("shared-job")
+        ] == ["/stable/shared/epoch-1.pt"]
+
+        restored = migrated._store.get_job("legacy-job")
+        assert restored["backend_job_id"] == "4242"
+        assert restored["status"] == "Complete"
+        assert restored["local_results_dir"] == "/legacy/results/legacy-job"
+        assert [
+            checkpoint["path"]
+            for checkpoint in migrated._store.get_checkpoints("legacy-job")
+        ] == ["/legacy/results/legacy-job/epoch-2.pt"]
+        assert legacy_db.is_file()
+    finally:
+        migrated._store.close()
 
 
 def test_real_venv_job_routes_nested_outputs_and_preserves_argv(sdk, tmp_path):
@@ -325,6 +419,52 @@ time.sleep(60)
     assert sdk.get_failure_analysis(job.id) is None
 
 
+def test_cancel_failure_stays_nonterminal_and_blocks_artifact_deletion(sdk, tmp_path):
+    script = _write_script(
+        tmp_path,
+        "import time\ntime.sleep(60)\n",
+        name="cancel_failure.py",
+    )
+    job = sdk.create_python_job(script=script, gpu_count=0)
+
+    with patch.object(
+        sdk,
+        "_terminate_process_group",
+        side_effect=RuntimeError("process group survived"),
+    ):
+        assert not sdk.cancel_job(job.id, timeout=0.1)
+
+    assert sdk._store.get_job(job.id)["status"] == "Canceling"
+    assert not sdk.delete_job_artifacts(job.id)
+
+    assert sdk.cancel_job(job.id, timeout=0.2)
+    assert sdk.get_job_status(job.id).status == "Canceled"
+
+
+def test_natural_completion_waits_for_background_process_group(sdk, tmp_path):
+    script = _write_script(
+        tmp_path,
+        """
+import subprocess
+import sys
+
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+print(f"background_pid={child.pid}", flush=True)
+""",
+        name="background_writer.py",
+    )
+    job = sdk.create_python_job(script=script, gpu_count=0)
+
+    assert _wait_for_terminal(sdk, job.id).status == "Complete"
+    child_pid = int(
+        sdk.get_job_logs(job.id).split("background_pid=", 1)[1].splitlines()[0]
+    )
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline and Path(f"/proc/{child_pid}").exists():
+        time.sleep(0.02)
+    assert not Path(f"/proc/{child_pid}").exists()
+
+
 def test_gpu_ids_are_explicit_and_count_must_match(sdk, tmp_path):
     script = _write_script(
         tmp_path,
@@ -541,12 +681,47 @@ def test_exception_immediately_after_spawn_is_rolled_back(
     monkeypatch.setattr(sdk_module.subprocess, "Popen", tracking_popen)
     monkeypatch.setattr(sdk_module, "_process_start_marker", fail_marker)
 
-    with pytest.raises(RuntimeError, match="marker read failed"):
+    with pytest.raises(RuntimeError, match="marker read failed") as raised:
         sdk.create_python_job(script=script, gpu_count=0)
 
     assert len(spawned) == 1
     assert spawned[0].poll() is not None
+    assert raised.value.tao_job_id == sdk.list_jobs()[0]["job_id"]
+    assert raised.value.tao_launch_uncertain is False
     assert sdk.list_jobs()[0]["status"] == "Error"
+
+
+def test_failed_post_spawn_rollback_retains_recoverable_process_identity(
+    sdk, tmp_path, monkeypatch,
+):
+    from tao_sdk.platforms.virtualenv import sdk as sdk_module
+
+    script = _write_script(tmp_path, "import time\ntime.sleep(60)\n")
+    real_terminate = sdk._terminate_process_group
+
+    def fail_marker(_pid):
+        raise RuntimeError("marker read failed")
+
+    def fail_termination(*_args, **_kwargs):
+        raise RuntimeError("termination not confirmed")
+
+    monkeypatch.setattr(sdk_module, "_process_start_marker", fail_marker)
+    monkeypatch.setattr(sdk, "_terminate_process_group", fail_termination)
+
+    with pytest.raises(RuntimeError, match="marker read failed") as raised:
+        sdk.create_python_job(script=script, gpu_count=0)
+
+    job_id = raised.value.tao_job_id
+    process = sdk._processes[job_id]
+    entry = sdk._store.get_job(job_id)
+    metadata = sdk._read_metadata_from_entry(entry)
+    assert entry["backend_job_id"] == str(process.pid)
+    assert entry["status"] == "Canceling"
+    assert metadata["status"] == "Canceling"
+    assert metadata["pid"] == process.pid
+    assert Path(metadata["cancel_path"]).exists()
+
+    real_terminate(process.pid, process=process, timeout=0.2)
 
 
 def test_invalid_hooks_are_rejected_before_process_launch(sdk, tmp_path):
@@ -634,6 +809,26 @@ def test_cancel_kills_worker_that_ignores_sigterm(sdk, tmp_path):
         os.kill(worker_pid, 0)
 
 
+def test_cancel_reaps_children_after_wrapper_exits_without_quiescence(
+    sdk, tmp_path, monkeypatch,
+):
+    script = _write_script(tmp_path, "import time\ntime.sleep(60)\n")
+    job = sdk.create_python_job(script=script, gpu_count=0)
+    process = sdk._processes[job.id]
+    real_terminate = sdk._terminate_process_group
+    terminate = MagicMock(side_effect=real_terminate)
+
+    monkeypatch.setattr(process, "poll", lambda: 0)
+    monkeypatch.setattr(
+        sdk, "_finalize_after_process_group_quiescence", lambda *a, **k: "Running"
+    )
+    monkeypatch.setattr(sdk, "_terminate_process_group", terminate)
+
+    assert sdk.cancel_job(job.id, timeout=0.2)
+    terminate.assert_called_once_with(process.pid, process=process, timeout=0.2)
+    assert sdk.get_job_status(job.id).status == "Canceled"
+
+
 def test_successful_script_does_not_leave_background_worker(sdk, tmp_path):
     script = _write_script(
         tmp_path,
@@ -701,32 +896,12 @@ def test_cancel_wins_cross_instance_lost_launcher_race(
     script = _write_script(tmp_path, "import time\ntime.sleep(60)\n")
     job = launcher.create_python_job(script=script, gpu_count=0)
 
-    error_waiting = threading.Event()
-    allow_error = threading.Event()
-    real_compare = checker._store.compare_and_set_job_status
-
-    def delayed_compare(job_id, expected_statuses, status):
-        if status == "Error":
-            error_waiting.set()
-            assert allow_error.wait(timeout=5)
-        return real_compare(job_id, expected_statuses, status)
-
     monkeypatch.setattr(checker, "_process_matches", lambda *args: False)
-    monkeypatch.setattr(
-        checker._store, "compare_and_set_job_status", delayed_compare
-    )
-    status_result = []
-    status_thread = threading.Thread(
-        target=lambda: status_result.append(checker.get_job_status(job.id))
-    )
-    status_thread.start()
-    assert error_waiting.wait(timeout=5)
-    assert canceler.cancel_job(job.id, timeout=0.2)
-    allow_error.set()
-    status_thread.join(timeout=5)
+    status = checker.get_job_status(job.id)
+    assert status.status == "Running"
+    assert "non-terminal" in status.message
 
-    assert not status_thread.is_alive()
-    assert status_result[0].status == "Canceled"
+    assert canceler.cancel_job(job.id, timeout=0.2)
     assert checker.get_job_status(job.id).status == "Canceled"
     assert canceler.get_job_status(job.id).status == "Canceled"
 
@@ -804,7 +979,7 @@ def test_recovered_pending_job_can_cancel_without_opening_start_gate(
         assert not Path(f"/proc/{launcher_pid}").exists()
 
 
-def test_pending_record_becomes_error_if_host_crashes_before_spawn(
+def test_pending_record_stays_nonterminal_if_host_crashes_before_spawn(
     real_venv, tmp_path, monkeypatch,
 ):
     from tao_sdk.platforms.virtualenv import sdk as sdk_module
@@ -830,8 +1005,8 @@ def test_pending_record_becomes_error_if_host_crashes_before_spawn(
     assert len(jobs) == 1
     status = recovered.get_job_status(jobs[0]["job_id"])
 
-    assert status.status == "Error"
-    assert "before the Python launcher started" in status.message
+    assert status.status == "Pending"
+    assert "non-terminal" in status.message
 
 
 def test_cancel_before_spawn_keeps_training_script_behind_start_gate(

@@ -117,3 +117,15 @@ class PythonScriptSDK(Protocol):
     def get_failure_analysis(self, job_id: str) -> dict | None:
         """Get local process failure details for a failed job."""
         ...
+
+
+class ArtifactCleanupSDK(Protocol):
+    """Optional capability for preflighted, job-scoped artifact reclamation."""
+
+    def validate_artifact_retention(self, **platform_kwargs) -> bool:
+        """Fail before launch if this output route cannot be reclaimed safely."""
+        ...
+
+    def delete_job_artifacts(self, job_id: str) -> bool:
+        """Delete persisted results belonging to one confirmed terminal job."""
+        ...

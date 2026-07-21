@@ -27,7 +27,12 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from tao_sdk.job_store import JobStore
+from tao_sdk.artifacts import delete_local_job_results, require_terminal_job
+from tao_sdk.job_store import (
+    JobStore,
+    merge_legacy_database,
+    resolve_sdk_state_paths,
+)
 from tao_sdk.models import Job, JobStatus
 from tao_sdk.spec_serialization import normalize_specs
 
@@ -87,6 +92,29 @@ def _active_group_members():
     try:
         proc_entries = os.scandir("/proc")
     except OSError:
+        result = subprocess.run(
+            ["ps", "-eo", "pid=,pgid=,stat="],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(
+                "cannot enumerate process group: " + result.stderr.strip()
+            )
+        for line in result.stdout.splitlines():
+            fields = line.split()
+            if len(fields) < 3:
+                continue
+            try:
+                pid = int(fields[0])
+                process_group = int(fields[1])
+            except ValueError:
+                continue
+            state = fields[2]
+            if pid != own_pid and process_group == group_id and not state.startswith("Z"):
+                members.append(pid)
         return members
     with proc_entries:
         for entry in proc_entries:
@@ -150,6 +178,7 @@ def main():
             _write_status(status_path, {
                 "return_code": -signal.SIGTERM,
                 "error": "Canceled before training started",
+                "group_quiescent": True,
                 "started_at": started_at,
                 "finished_at": time.time(),
             })
@@ -159,6 +188,7 @@ def main():
         _write_status(status_path, {
             "return_code": -signal.SIGTERM,
             "error": "Canceled before training started",
+            "group_quiescent": True,
             "started_at": started_at,
             "finished_at": time.time(),
         })
@@ -170,10 +200,12 @@ def main():
         traceback.print_exc()
         return_code = 127
         error = f"{type(exc).__name__}: {exc}"
+    group_quiescent = True
     try:
         _stop_remaining_group_members()
     except BaseException as exc:
         traceback.print_exc()
+        group_quiescent = False
         cleanup_error = f"{type(exc).__name__}: {exc}"
         error = f"{error}; {cleanup_error}" if error else cleanup_error
         if return_code == 0:
@@ -181,6 +213,7 @@ def main():
     _write_status(status_path, {
         "return_code": return_code,
         "error": error,
+        "group_quiescent": group_quiescent,
         "started_at": started_at,
         "finished_at": time.time(),
     })
@@ -350,7 +383,9 @@ class VirtualEnvSDK:
     Args:
         venv_path: A virtual-environment root containing ``pyvenv.cfg`` and an
             executable ``bin/python``.
-        work_dir: Root for isolated ``jobs/<job-id>`` directories.
+        work_dir: Root for isolated ``jobs/<job-id>`` directories. When
+            omitted, uses ``TAO_SDK_STATE_DIR/virtualenv`` (or
+            ``~/.tao_sdk/virtualenv``), so recovery does not depend on cwd.
         state_file: SQLite state path. A ``.json`` suffix is converted to
             ``.db`` for compatibility with the other SDK constructors.
 
@@ -363,12 +398,18 @@ class VirtualEnvSDK:
     def __init__(
         self,
         venv_path: str | os.PathLike[str],
-        work_dir: str | os.PathLike[str] = ".tao/virtualenv",
+        work_dir: str | os.PathLike[str] | None = None,
         state_file: str | os.PathLike[str] | None = None,
     ):
         self.venv_path = self._validate_venv(venv_path)
         self.python_path = self.venv_path / "bin" / "python"
-        self.work_dir = Path(work_dir).expanduser().resolve()
+        using_default_layout = work_dir is None and state_file is None
+        if work_dir is None:
+            default_state_file, _default_db = resolve_sdk_state_paths()
+            resolved_work_dir = Path(default_state_file).parent / "virtualenv"
+        else:
+            resolved_work_dir = Path(work_dir).expanduser()
+        self.work_dir = resolved_work_dir.resolve()
         self.jobs_dir = self.work_dir / "jobs"
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
 
@@ -378,6 +419,23 @@ class VirtualEnvSDK:
         if not raw_state_path.is_absolute():
             raw_state_path = Path.cwd() / raw_state_path
         raw_state_path.parent.mkdir(parents=True, exist_ok=True)
+
+        if using_default_layout:
+            legacy_db = Path.cwd() / ".tao" / "virtualenv" / "tao_session.db"
+            if (
+                legacy_db.is_file()
+                and legacy_db.resolve() != raw_state_path.resolve()
+            ):
+                imported = merge_legacy_database(
+                    legacy_db,
+                    raw_state_path.resolve(),
+                )
+                if imported:
+                    logger.info(
+                        "Migrated %d VirtualEnv jobs from legacy state %s",
+                        imported,
+                        legacy_db,
+                    )
 
         self._store = JobStore(db_path=str(raw_state_path.resolve()))
         self._jobs: dict[str, Job] = {}
@@ -632,7 +690,23 @@ class VirtualEnvSDK:
             except Exception:
                 logger.exception("Failed to write launch error metadata for %s", job_id)
             if process is not None:
-                self._abort_spawned_process(job_id, process)
+                quiescent = self._abort_spawned_process(job_id, process)
+                if not quiescent:
+                    metadata.update({
+                        "status": "Canceling",
+                        "pid": process.pid,
+                        "message": (
+                            "Job launch failed after spawn and process-group "
+                            "termination is not yet confirmed"
+                        ),
+                    })
+                    try:
+                        self._write_metadata(job_dir, metadata)
+                    except Exception:
+                        logger.exception(
+                            "Failed to persist recoverable launch metadata for %s",
+                            job_id,
+                        )
             else:
                 try:
                     with self._lock:
@@ -641,6 +715,9 @@ class VirtualEnvSDK:
                         )
                 except Exception:
                     logger.exception("Failed to persist launch error for %s", job_id)
+                quiescent = True
+            exc.tao_job_id = job_id
+            exc.tao_launch_uncertain = not quiescent
             raise
 
         logger.info("Python job %s started as PID %s", job_id, process.pid)
@@ -704,12 +781,56 @@ class VirtualEnvSDK:
 
     def _abort_spawned_process(
         self, job_id: str, process: subprocess.Popen, timeout: float = 5.0,
-    ) -> None:
-        """Roll back a launch that failed after ``Popen`` succeeded."""
+    ) -> bool:
+        """Roll back a spawned process, retaining identity until quiescent."""
+        try:
+            with self._lock:
+                entry = self._store.get_job(job_id)
+                metadata = self._read_metadata_from_entry(entry) if entry else {}
+                self._request_cancel(metadata)
+        except Exception:
+            logger.exception(
+                "Failed to persist pre-termination cancel intent for %s", job_id
+            )
         try:
             self._terminate_process_group(process.pid, process=process, timeout=timeout)
         except Exception:
             logger.exception("Failed to terminate rolled-back Python job %s", job_id)
+            try:
+                with self._lock:
+                    entry = self._store.get_job(job_id)
+                    if entry:
+                        self._store.update_job_backend_id(
+                            job_id, str(process.pid), status="Running"
+                        )
+                        self._store.compare_and_set_job_status(
+                            job_id, ("Pending", "Running"), "Canceling"
+                        )
+                        current = self._store.get_job(job_id) or entry
+                        self._jobs.setdefault(
+                            job_id,
+                            Job(
+                                id=job_id,
+                                network_arch=current.get("network_arch", ""),
+                                action=current.get("action", ""),
+                                workspace_id=current.get("workspace_id", "local"),
+                                backend_type="virtualenv",
+                                status="Canceling",
+                                backend_job_id=str(process.pid),
+                                results_dir=current.get("results_dir", ""),
+                                local_results_dir=current.get(
+                                    "local_results_dir", ""
+                                ),
+                            ),
+                        )
+                    self._processes[job_id] = process
+                    self._hooks.setdefault(job_id, {})
+            except Exception:
+                logger.exception(
+                    "Failed to retain recoverable Python job identity for %s",
+                    job_id,
+                )
+            return False
         try:
             with self._lock:
                 self._processes.pop(job_id, None)
@@ -722,6 +843,7 @@ class VirtualEnvSDK:
                     )
         except Exception:
             logger.exception("Failed to persist rollback for Python job %s", job_id)
+        return True
 
     @staticmethod
     def _terminate_process_group(
@@ -914,7 +1036,31 @@ class VirtualEnvSDK:
 
     def _watch_process(self, job_id: str, process: subprocess.Popen) -> None:
         return_code = process.wait()
-        self._finalize_job(job_id, return_code)
+        self._finalize_after_process_group_quiescence(
+            job_id, process.pid, return_code, process=process
+        )
+
+    def _finalize_after_process_group_quiescence(
+        self,
+        job_id: str,
+        pid: int,
+        return_code: int,
+        *,
+        process: subprocess.Popen | None = None,
+    ) -> str:
+        """Finalize only after forked/background writers have also stopped."""
+        with self._lock:
+            entry = self._store.get_job(job_id)
+            metadata = self._read_metadata_from_entry(entry) if entry else {}
+            exit_record = self._read_exit_record(metadata)
+            if not exit_record or exit_record.get("group_quiescent") is not True:
+                logger.warning(
+                    "Job %s parent exited but its durable process-group quiescence "
+                    "record is missing or false",
+                    job_id,
+                )
+                return entry.get("status", "Running") if entry else "Unknown"
+            return self._finalize_job(job_id, return_code)
 
     @staticmethod
     def _read_record(path_value: str | None) -> dict | None:
@@ -1055,7 +1201,15 @@ class VirtualEnvSDK:
             recorded_code = (exit_record or {}).get("return_code")
             if isinstance(recorded_code, int) and not isinstance(recorded_code, bool):
                 return_code = recorded_code
-            if previous == "Canceled" or job_id in self._canceled:
+            cancel_path = metadata.get("cancel_path")
+            cancel_requested = bool(
+                cancel_path and Path(cancel_path).exists()
+            )
+            if (
+                previous in {"Canceling", "Canceled"}
+                or cancel_requested
+                or job_id in self._canceled
+            ):
                 proposed_status = "Canceled"
                 proposed_message = "Process group was canceled"
             elif return_code == 0:
@@ -1073,7 +1227,7 @@ class VirtualEnvSDK:
                 status = previous
             else:
                 transitioned = self._store.compare_and_set_job_status(
-                    job_id, ("Pending", "Running"), proposed_status
+                    job_id, ("Pending", "Running", "Canceling"), proposed_status
                 )
                 current_entry = self._store.get_job(job_id) or entry
                 status = current_entry.get("status", proposed_status)
@@ -1143,7 +1297,12 @@ class VirtualEnvSDK:
                     status = "Running"
                     message = f"Process {process.pid} is running"
                 else:
-                    status = self._finalize_job(job_id, return_code)
+                    status = self._finalize_after_process_group_quiescence(
+                        job_id,
+                        process.pid,
+                        return_code,
+                        process=process,
+                    )
                     entry = self._store.get_job(job_id) or entry
                     message = self._read_metadata_from_entry(entry).get("message", "")
             else:
@@ -1167,7 +1326,9 @@ class VirtualEnvSDK:
                     if isinstance(recorded_code, int) and not isinstance(
                         recorded_code, bool
                     ):
-                        status = self._finalize_job(job_id, recorded_code)
+                        status = self._finalize_after_process_group_quiescence(
+                            job_id, pid, recorded_code
+                        )
                         entry = self._store.get_job(job_id) or entry
                         message = self._read_metadata_from_entry(entry).get(
                             "message", ""
@@ -1185,18 +1346,14 @@ class VirtualEnvSDK:
                         if launch_age < _PENDING_LAUNCH_GRACE_SECONDS:
                             message = "Waiting for the durable launcher record"
                         else:
-                            status, message = self._transition_active_job(
-                                entry,
-                                metadata,
-                                "Error",
-                                "Job host ended before the Python launcher started",
+                            message = (
+                                "Python launcher identity is unavailable; keeping "
+                                "the job non-terminal for safe manual recovery"
                             )
                     else:
-                        status, message = self._transition_active_job(
-                            entry,
-                            metadata,
-                            "Error",
-                            "Job launcher ended before a durable exit status was recorded",
+                        message = (
+                            "Python launcher ended without a durable quiescence "
+                            "record; keeping the job non-terminal"
                         )
             return JobStatus(job_id=job_id, status=status, message=message)
 
@@ -1247,30 +1404,68 @@ class VirtualEnvSDK:
             if process is not None:
                 return_code = process.poll()
                 if return_code is not None:
-                    self._finalize_job(job_id, return_code)
-                    return False
+                    terminal_status = self._finalize_after_process_group_quiescence(
+                        job_id,
+                        process.pid,
+                        return_code,
+                        process=process,
+                    )
+                    if terminal_status in _TERMINAL_STATUSES:
+                        return False
+                    # The wrapper can exit before a forked training child. A
+                    # false/missing group-quiescence record means cancellation
+                    # must still terminate this exact in-memory process group.
             else:
                 exit_record = self._read_exit_record(metadata)
                 recorded_code = (exit_record or {}).get("return_code")
                 if isinstance(recorded_code, int) and not isinstance(
                     recorded_code, bool
                 ):
-                    self._finalize_job(job_id, recorded_code)
-                    return False
+                    terminal_status = self._finalize_after_process_group_quiescence(
+                        job_id, pid, recorded_code
+                    )
+                    if terminal_status in _TERMINAL_STATUSES:
+                        return False
                 if pid and not self._process_matches(pid, metadata):
+                    # Never signal a persisted PGID after its launcher identity
+                    # is gone; the number may have been reused by another job.
                     return False
-            if not self._store.compare_and_set_job_status(
-                job_id, ("Pending", "Running"), "Canceled"
-            ):
-                return False
+            if entry.get("status") != "Canceling":
+                if not self._store.compare_and_set_job_status(
+                    job_id, ("Pending", "Running"), "Canceling"
+                ):
+                    return False
             self._request_cancel(metadata)
             self._canceled.add(job_id)
             job = self._jobs.get(job_id)
             if job:
-                job.status = "Canceled"
+                job.status = "Canceling"
 
-        if pid:
-            self._terminate_process_group(pid, process=process, timeout=timeout)
+        try:
+            if pid:
+                self._terminate_process_group(pid, process=process, timeout=timeout)
+        except Exception as exc:
+            logger.warning(
+                "Could not confirm process-group termination for job %s: %s",
+                job_id,
+                exc,
+            )
+            return False
+
+        with self._lock:
+            current_entry = self._store.get_job(job_id) or entry
+            current_status = current_entry.get("status", "Unknown")
+            if current_status == "Canceling":
+                self._store.compare_and_set_job_status(
+                    job_id, ("Canceling",), "Canceled"
+                )
+                current_entry = self._store.get_job(job_id) or current_entry
+                current_status = current_entry.get("status", "Unknown")
+            if current_status != "Canceled":
+                return False
+            job = self._jobs.get(job_id)
+            if job:
+                job.status = "Canceled"
 
         metadata.update({
             "status": "Canceled",
@@ -1337,6 +1532,29 @@ class VirtualEnvSDK:
         with self._lock:
             entry = self._store.get_job(job_id)
         return entry.get("local_results_dir", "") if entry else ""
+
+    def delete_job_artifacts(self, job_id: str) -> bool:
+        """Delete only the result subtree for one local Python job."""
+        with self._lock:
+            entry = self._store.get_job(job_id)
+        if not entry:
+            return False
+        results_dir = entry.get("local_results_dir", "")
+        expected = self.jobs_dir.resolve() / job_id / "results"
+        try:
+            require_terminal_job(entry)
+            resolved_job_dir = expected.parent.resolve()
+            if resolved_job_dir.parent != self.jobs_dir.resolve():
+                raise ValueError("job directory escapes the virtualenv jobs root")
+            deleted = delete_local_job_results(
+                results_dir, job_id, expected_path=expected
+            )
+            if deleted:
+                self._store.delete_checkpoints(job_id)
+            return deleted
+        except (OSError, ValueError) as exc:
+            logger.warning("Could not delete artifacts for job %s: %s", job_id, exc)
+            return False
 
     def list_results(self, job_id: str) -> list[str]:
         results_dir = self.get_job_results_dir(job_id)
