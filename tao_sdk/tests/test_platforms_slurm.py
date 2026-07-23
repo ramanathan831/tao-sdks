@@ -105,7 +105,7 @@ def test_results_root_prefix_uses_handler_default_when_not_set():
     assert handler.base_results_dir in prefix
 
 
-def test_slurm_script_exposes_gpu_worker_count_to_lightning():
+def test_slurm_script_lets_lightning_spawn_gpu_workers_in_one_container():
     """One Pyxis task launches the container, then Lightning spawns GPU workers."""
     from tao_sdk.platforms.slurm.handler import SlurmHandler
 
@@ -138,6 +138,7 @@ def test_slurm_script_exposes_gpu_worker_count_to_lightning():
     assert "#SBATCH --ntasks-per-node=1" in script
     assert "#SBATCH --gres=gpu:8" in script
     assert (
-        "-- env SLURM_NTASKS_PER_NODE=8 "
+        "--job-name=interactive -- "
         "/bin/bash /lustre/fsw/tao/entrypoints/job.sh"
     ) in script
+    assert "env SLURM_NTASKS_PER_NODE=8" not in script

@@ -1362,18 +1362,13 @@ class SlurmHandler(BaseHandler):
             srun_base += " -o $OUTFILE -e $ERRFILE --open-mode=append"
         if network == "cosmos-rl":
             srun_base += " --no-container-mount-home --export=ALL"
-
-        container_command = command
-        if num_gpus > 0:
-            # Pyxis intentionally launches one container task per node and TAO
-            # launches the per-GPU workers inside that container. Lightning
-            # otherwise compares ``devices`` with SLURM's allocation-level
-            # ``SLURM_NTASKS_PER_NODE=1`` and rejects a valid multi-GPU run
-            # before the local workers can be spawned. Present the worker count
-            # only to the in-container command while retaining one srun task.
-            container_command = (
-                f"env SLURM_NTASKS_PER_NODE={num_gpus} {command}"
-            )
+        if not is_multi_node and num_gpus > 1:
+            # Keep one Pyxis container task per node and let Lightning launch
+            # the local per-GPU workers. Lightning explicitly treats an
+            # ``interactive`` srun step as an allocation in which it must
+            # create the processes itself; without this, it assumes SLURM
+            # already launched one task per GPU.
+            srun_base += " --job-name=interactive"
 
         if use_timeout:
             timeout_mins = (
@@ -1382,10 +1377,10 @@ class SlurmHandler(BaseHandler):
                 else int(max(time_hours - 0.2, 0.1) * 60)
             )
             script_lines.append(
-                f"timeout {timeout_mins}m {srun_base} -- {container_command}"
+                f"timeout {timeout_mins}m {srun_base} -- {command}"
             )
         else:
-            script_lines.append(f"{srun_base} -- {container_command}")
+            script_lines.append(f"{srun_base} -- {command}")
 
         if use_timeout and use_requeue:
             script_lines.extend([
