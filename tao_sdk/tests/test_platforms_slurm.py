@@ -137,8 +137,12 @@ def test_slurm_script_lets_lightning_spawn_gpu_workers_in_one_container():
 
     assert "#SBATCH --ntasks-per-node=1" in script
     assert "#SBATCH --gres=gpu:8" in script
-    assert (
-        "--job-name=interactive -- "
-        "/bin/bash /lustre/fsw/tao/entrypoints/job.sh"
-    ) in script
+    launch_line = next(
+        line for line in script.splitlines()
+        if "srun --container-image=" in line
+    )
+    assert "--job-name=interactive -- env " in launch_line
+    assert "-u RANK -u WORLD_SIZE -u LOCAL_RANK" in launch_line
+    assert "-u SLURM_NTASKS -u SLURM_NTASKS_PER_NODE" in launch_line
+    assert launch_line.endswith("/bin/bash /lustre/fsw/tao/entrypoints/job.sh")
     assert "env SLURM_NTASKS_PER_NODE=8" not in script

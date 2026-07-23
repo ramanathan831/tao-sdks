@@ -1362,13 +1362,32 @@ class SlurmHandler(BaseHandler):
             srun_base += " -o $OUTFILE -e $ERRFILE --open-mode=append"
         if network == "cosmos-rl":
             srun_base += " --no-container-mount-home --export=ALL"
+        container_command = command
         if not is_multi_node and num_gpus > 1:
             # Keep one Pyxis container task per node and let Lightning launch
-            # the local per-GPU workers. Lightning explicitly treats an
-            # ``interactive`` srun step as an allocation in which it must
-            # create the processes itself; without this, it assumes SLURM
-            # already launched one task per GPU.
+            # the local per-GPU workers. Pyxis/srun exports both SLURM and
+            # torch-elastic launcher variables for its one container task.
+            # Remove those only from the in-container command so Lightning
+            # does not mistake that task for an externally launched 1-rank
+            # process group. Child workers receive fresh rank variables from
+            # Lightning's local launcher.
             srun_base += " --job-name=interactive"
+            launcher_vars = (
+                "RANK",
+                "WORLD_SIZE",
+                "LOCAL_RANK",
+                "GROUP_RANK",
+                "LOCAL_WORLD_SIZE",
+                "ROLE_RANK",
+                "ROLE_WORLD_SIZE",
+                "SLURM_NTASKS",
+                "SLURM_NTASKS_PER_NODE",
+                "SLURM_PROCID",
+                "SLURM_LOCALID",
+                "SLURM_NODEID",
+            )
+            unset_args = " ".join(f"-u {name}" for name in launcher_vars)
+            container_command = f"env {unset_args} {command}"
 
         if use_timeout:
             timeout_mins = (
@@ -1377,10 +1396,10 @@ class SlurmHandler(BaseHandler):
                 else int(max(time_hours - 0.2, 0.1) * 60)
             )
             script_lines.append(
-                f"timeout {timeout_mins}m {srun_base} -- {command}"
+                f"timeout {timeout_mins}m {srun_base} -- {container_command}"
             )
         else:
-            script_lines.append(f"{srun_base} -- {command}")
+            script_lines.append(f"{srun_base} -- {container_command}")
 
         if use_timeout and use_requeue:
             script_lines.extend([
