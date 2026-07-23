@@ -103,3 +103,41 @@ def test_results_root_prefix_uses_handler_default_when_not_set():
     prefix = sdk._results_root_prefix()
     assert prefix.endswith("/results")
     assert handler.base_results_dir in prefix
+
+
+def test_slurm_script_exposes_gpu_worker_count_to_lightning():
+    """One Pyxis task launches the container, then Lightning spawns GPU workers."""
+    from tao_sdk.platforms.slurm.handler import SlurmHandler
+
+    handler = SlurmHandler(
+        slurm_user="alice",
+        slurm_hostnames=["login01"],
+        base_results_dir="/lustre/fsw/tao",
+    )
+    script = handler._build_slurm_script(
+        job_name="dino-eight-gpu",
+        num_nodes=1,
+        num_gpus=8,
+        cpus_per_task=16,
+        time_hours=4,
+        account=None,
+        partition="polar",
+        log_dir="/lustre/fsw/tao/slurm-logs",
+        mail_user=None,
+        image="nvcr.io/nvidia/tao/tao-toolkit:7.0.1-pyt",
+        container_mounts="/lustre",
+        use_timeout=True,
+        timeout_hours=3.8,
+        use_requeue=True,
+        use_srun=False,
+        command="/bin/bash /lustre/fsw/tao/entrypoints/job.sh",
+        docker_env_vars={},
+        exclusive=True,
+    )
+
+    assert "#SBATCH --ntasks-per-node=1" in script
+    assert "#SBATCH --gres=gpu:8" in script
+    assert (
+        "-- env SLURM_NTASKS_PER_NODE=8 "
+        "/bin/bash /lustre/fsw/tao/entrypoints/job.sh"
+    ) in script
