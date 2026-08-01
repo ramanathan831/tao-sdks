@@ -452,6 +452,57 @@ def test_slurm_max_job_retries_accepts_zero_and_positive_caps(
     assert positive.max_job_retries == 3
 
 
+@pytest.mark.parametrize(
+    ("squeue_state", "expected"),
+    [
+        ("CANCELLED by 41852", "CANCELLED"),
+        ("COMPLETED+", "COMPLETED"),
+        ("RUNNING", "RUNNING"),
+    ],
+)
+def test_slurm_status_normalizes_scheduler_annotations(
+    monkeypatch,
+    tmp_path,
+    squeue_state,
+    expected,
+):
+    handler = _make_handler(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        handler,
+        "_ssh",
+        MagicMock(
+            return_value=subprocess.CompletedProcess(
+                args=[], returncode=0, stdout=squeue_state + "\n", stderr=""
+            )
+        ),
+    )
+
+    assert handler.get_slurm_job_status("123") == expected
+
+
+def test_sacct_cancelled_by_user_maps_to_canceled_tao_status(
+    monkeypatch,
+    tmp_path,
+):
+    handler = _make_handler(monkeypatch, tmp_path)
+    responses = iter(
+        [
+            subprocess.CompletedProcess(
+                args=[], returncode=0, stdout="", stderr=""
+            ),
+            subprocess.CompletedProcess(
+                args=[],
+                returncode=0,
+                stdout="CANCELLED by 41852|\n",
+                stderr="",
+            ),
+        ]
+    )
+    monkeypatch.setattr(handler, "_ssh", MagicMock(side_effect=responses))
+
+    assert handler.get_slurm_job_status("123") == "CANCELLED"
+
+
 def test_slurm_max_job_retries_environment_drives_self_requeue_cap(
     monkeypatch,
     tmp_path,
