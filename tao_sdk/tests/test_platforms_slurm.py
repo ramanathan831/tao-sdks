@@ -10,6 +10,8 @@ for unit tests.
 
 from __future__ import annotations
 
+import os
+import subprocess
 from unittest.mock import MagicMock
 
 import pytest
@@ -149,6 +151,7 @@ def test_slurm_script_lets_lightning_spawn_gpu_workers_in_one_container():
         use_timeout=True,
         timeout_hours=3.8,
         use_requeue=True,
+        max_job_retries=10,
         use_srun=False,
         command="/bin/bash /lustre/fsw/tao/entrypoints/job.sh",
         docker_env_vars={},
@@ -166,6 +169,177 @@ def test_slurm_script_lets_lightning_spawn_gpu_workers_in_one_container():
     assert "-u SLURM_NTASKS -u SLURM_NTASKS_PER_NODE" in launch_line
     assert launch_line.endswith("/bin/bash /lustre/fsw/tao/entrypoints/job.sh")
     assert "env SLURM_NTASKS_PER_NODE=8" not in script
+    assert "#SBATCH --time=04:00:00" in script
+    assert "#SBATCH --requeue" in script
+    assert "timeout 228m " in script
+    assert 'restart_count="${SLURM_RESTART_COUNT:-0}"' in script
+    assert "elif (( 10#$restart_count < 10 )); then" in script
+    assert 'scontrol requeue "$SLURM_JOB_ID"' in script
+
+
+def _run_self_requeue_script(
+    script,
+    tmp_path,
+    *,
+    restart_count,
+    timeout_status=124,
+):
+    trace = tmp_path / "scontrol.trace"
+    trace.unlink(missing_ok=True)
+    environment = {
+        **os.environ,
+        "SLURM_JOB_ID": "12345",
+        "SCONTROL_TRACE": str(trace),
+        "FAKE_TIMEOUT_STATUS": str(timeout_status),
+    }
+    if restart_count is None:
+        environment.pop("SLURM_RESTART_COUNT", None)
+    else:
+        environment["SLURM_RESTART_COUNT"] = str(restart_count)
+    harness = "\n".join([
+        'timeout() { return "$FAKE_TIMEOUT_STATUS"; }',
+        'scontrol() { printf "%s\\n" "$*" >> "$SCONTROL_TRACE"; }',
+        script,
+    ])
+    result = subprocess.run(
+        ["bash", "-c", harness],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=environment,
+        timeout=10,
+    )
+    calls = trace.read_text(encoding="utf-8").splitlines() if trace.exists() else []
+    return result, calls
+
+
+def _build_self_requeue_script(handler):
+    return handler._build_slurm_script(
+        job_name="bounded-requeue",
+        num_nodes=1,
+        num_gpus=1,
+        cpus_per_task=1,
+        time_hours=4,
+        account=None,
+        partition="polar3",
+        log_dir="/lustre/fsw/tao/slurm-logs",
+        mail_user=None,
+        image="/lustre/fsw/tao/image.sqsh",
+        container_mounts="/lustre",
+        use_timeout=True,
+        timeout_hours=3.8,
+        use_requeue=True,
+        max_job_retries=handler.max_job_retries,
+        use_srun=False,
+        command="true",
+        docker_env_vars={},
+        exclusive=False,
+    )
+
+
+def test_timeout_self_requeue_uses_restart_count_and_stops_at_configured_cap(
+    monkeypatch,
+    tmp_path,
+):
+    handler = _make_handler(
+        monkeypatch,
+        tmp_path,
+        creds={"SLURM_MAX_JOB_RETRIES": "3"},
+    )
+    script = _build_self_requeue_script(handler)
+
+    initial, initial_calls = _run_self_requeue_script(
+        script,
+        tmp_path,
+        restart_count=None,
+    )
+    assert initial.returncode == 0
+    assert initial_calls == ["requeue 12345"]
+
+    below_cap, below_cap_calls = _run_self_requeue_script(
+        script,
+        tmp_path,
+        restart_count=2,
+    )
+    assert below_cap.returncode == 0
+    assert below_cap_calls == ["requeue 12345"]
+
+    at_cap, at_cap_calls = _run_self_requeue_script(
+        script,
+        tmp_path,
+        restart_count=3,
+    )
+    assert at_cap.returncode == 124
+    assert at_cap_calls == []
+    assert "Maximum timeout self-requeue count (3) exhausted" in at_cap.stderr
+
+    leading_zero, leading_zero_calls = _run_self_requeue_script(
+        script,
+        tmp_path,
+        restart_count="02",
+    )
+    assert leading_zero.returncode == 0
+    assert leading_zero_calls == ["requeue 12345"]
+
+
+def test_self_requeue_footer_preserves_non_timeout_command_failure(
+    monkeypatch,
+    tmp_path,
+):
+    handler = _make_handler(
+        monkeypatch,
+        tmp_path,
+        creds={"SLURM_MAX_JOB_RETRIES": "3"},
+    )
+    script = _build_self_requeue_script(handler)
+
+    result, calls = _run_self_requeue_script(
+        script,
+        tmp_path,
+        restart_count=0,
+        timeout_status=42,
+    )
+    assert result.returncode == 42
+    assert calls == []
+
+
+def test_timeout_self_requeue_rejects_invalid_scheduler_restart_count(
+    monkeypatch,
+    tmp_path,
+):
+    handler = _make_handler(
+        monkeypatch,
+        tmp_path,
+        creds={"SLURM_MAX_JOB_RETRIES": "3"},
+    )
+    script = _build_self_requeue_script(handler)
+
+    result, calls = _run_self_requeue_script(
+        script,
+        tmp_path,
+        restart_count="not-an-integer",
+    )
+    assert result.returncode == 124
+    assert calls == []
+    assert "Invalid SLURM_RESTART_COUNT: not-an-integer" in result.stderr
+
+
+def test_zero_retry_cap_disables_timeout_self_requeue(monkeypatch, tmp_path):
+    handler = _make_handler(
+        monkeypatch,
+        tmp_path,
+        creds={"SLURM_MAX_JOB_RETRIES": 0},
+    )
+
+    result, calls = _run_self_requeue_script(
+        _build_self_requeue_script(handler),
+        tmp_path,
+        restart_count=None,
+    )
+
+    assert result.returncode == 124
+    assert calls == []
+    assert "Maximum timeout self-requeue count (0) exhausted" in result.stderr
 
 
 def test_slurm_sqsh_fallback_and_retry_defaults_remain_backward_compatible(
@@ -276,6 +450,28 @@ def test_slurm_max_job_retries_accepts_zero_and_positive_caps(
 
     assert zero.max_job_retries == 0
     assert positive.max_job_retries == 3
+
+
+def test_slurm_max_job_retries_environment_drives_self_requeue_cap(
+    monkeypatch,
+    tmp_path,
+):
+    from tao_sdk.platforms.slurm import handler as module
+
+    monkeypatch.setattr(module, "STATE_PATH", tmp_path / "slurm-state.json")
+    monkeypatch.setenv("SLURM_MAX_JOB_RETRIES", "4")
+    handler = module.SlurmHandler(
+        slurm_user="alice",
+        slurm_hostnames=["login01"],
+        creds={},
+        base_results_dir="/lustre/fsw/tao",
+    )
+
+    assert handler.max_job_retries == 4
+    assert (
+        "elif (( 10#$restart_count < 4 )); then"
+        in _build_self_requeue_script(handler)
+    )
 
 
 def test_configured_slurm_retry_cap_blocks_resubmission(monkeypatch, tmp_path):
