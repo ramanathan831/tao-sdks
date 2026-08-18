@@ -113,6 +113,7 @@ class SlurmSDK:
         partition: str | None = None,
         account: str | None = None,
         mounts: list | None = None,
+        exclude_nodes: list[str] | str | None = None,
     ) -> Job:
         """Submit a job to SLURM.
 
@@ -133,6 +134,9 @@ class SlurmSDK:
             partition: SLURM partition (queue) override.
             account: SLURM accounting key override.
             mounts: Extra Pyxis container-mount strings.
+            exclude_nodes: SLURM nodes to exclude from this submission. This
+                is intended for recorded infrastructure retries after a node
+                has been diagnosed as unhealthy.
         """
         job_id = str(uuid.uuid4())
         canonical_results_root = self._handler.get_canonical_results_root()
@@ -219,6 +223,7 @@ class SlurmSDK:
                 mounts=mounts,
                 partition=partition,
                 account=account,
+                exclude_nodes=exclude_nodes,
             )
             self._persist_current_runtime(job_id, required=True)
         except Exception as exc:

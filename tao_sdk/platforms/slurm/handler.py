@@ -584,6 +584,7 @@ class SlurmHandler(BaseHandler):
         account = self.account or self._detect_default_account() or DEFAULT_ACCOUNT
         partition = kwargs.get("partition") or dedicated_node_group or self.partition
         allowed_nodes = kwargs.get("allowed_nodes")
+        exclude_nodes = kwargs.get("exclude_nodes")
 
         num_gpus = self._num_gpus_from_shape(resource_shape)
         num_nodes = max(int(num_nodes or 1), 1)
@@ -629,6 +630,7 @@ class SlurmHandler(BaseHandler):
         runtime_identity.update({
             "partition": partition,
             "allowed_nodes": allowed_nodes,
+            "exclude_nodes": exclude_nodes,
             "account": account,
             "hostname": self.login_hostname,
             "submission_attempted": False,
@@ -686,6 +688,7 @@ class SlurmHandler(BaseHandler):
             exclusive=exclusive,
             network=network,
             allowed_nodes=allowed_nodes,
+            exclude_nodes=exclude_nodes,
         )
         self._scp_text(slurm_script, remote_script)
 
@@ -1257,6 +1260,7 @@ class SlurmHandler(BaseHandler):
         exclusive: bool,
         network: str | None = None,
         allowed_nodes: list[str] | str | None = None,
+        exclude_nodes: list[str] | str | None = None,
     ) -> str:
         """Build a Core-style sbatch script for SDK entrypoint execution."""
         time_str = f"{int(time_hours):02d}:{int((time_hours % 1) * 60):02d}:00"
@@ -1302,6 +1306,9 @@ class SlurmHandler(BaseHandler):
         nodelist = self._format_node_list(allowed_nodes)
         if nodelist:
             script_lines.append(f"#SBATCH --nodelist={nodelist}")
+        excluded = self._format_node_list(exclude_nodes)
+        if excluded:
+            script_lines.append(f"#SBATCH --exclude={excluded}")
 
         script_lines.extend([
             f"#SBATCH --output={log_dir}/%x-%j/main.out",
